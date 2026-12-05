@@ -14,14 +14,20 @@
 import JetStream
 import Logging
 import NIO
-import Nats
 import NatsServer
 import XCTest
+
+@testable import Nats
 
 class JetStreamTests: XCTestCase {
 
     static var allTests = [
         ("testJetStreamContext", testJetStreamContext),
+        ("testPublishRejected", testPublishRejected),
+        ("testPublishRemovesAckSubscription", testPublishRemovesAckSubscription),
+        ("testPublishWithMessageId", testPublishWithMessageId),
+        ("testPublishWithExpectations", testPublishWithExpectations),
+        ("testPublishOptionsReplaceHeaders", testPublishOptionsReplaceHeaders),
         ("testJetStreamNotEnabled", testJetStreamNotEnabled),
         ("testJetStreamNotEnabledForAccount", testJetStreamNotEnabledForAccount),
         ("testStreamCRUD", testStreamCRUD),
@@ -119,6 +125,244 @@ class JetStreamTests: XCTestCase {
 
         let js = JetStreamContext(client: client, domain: "ABC")
         _ = try await js.createStream(cfg: StreamConfig(name: "TEST", subjects: ["foo"]))
+    }
+
+    func testPublishRejected() async throws {
+        let bundle = Bundle.module
+        natsServer.start(
+            cfg: bundle.url(forResource: "jetstream", withExtension: "conf")!.relativePath)
+        logger.logLevel = .critical
+
+        let client = NatsClientOptions().url(URL(string: natsServer.clientURL)!).build()
+        try await client.connect()
+
+        let ctx = JetStreamContext(client: client)
+        _ = try await ctx.createStream(
+            cfg: StreamConfig(name: "test", subjects: ["foo"], maxMsgs: 1, discard: .new))
+
+        let ack = try await ctx.publish("foo", message: "1".data(using: .utf8)!).wait()
+        XCTAssertEqual(ack.seq, 1)
+
+        // the server acknowledges a rejected message with an error, the stream name and
+        // sequence 0
+        var headers = NatsHeaderMap()
+        headers[try NatsHeaderName("Nats-Expected-Last-Sequence")] = NatsHeaderValue("5")
+        var errOk = false
+        do {
+            _ = try await ctx.publish("foo", message: "2".data(using: .utf8)!, headers: headers)
+                .wait()
+        } catch JetStreamError.PublishError.streamWrongLastSequence(_) {
+            // success
+            errOk = true
+        }
+        XCTAssertTrue(errOk, "Expected wrong last sequence error")
+
+        // the stream is full and discards new messages
+        errOk = false
+        do {
+            _ = try await ctx.publish("foo", message: "2".data(using: .utf8)!).wait()
+        } catch let err as JetStreamError.APIError where err.errorCode == .streamStoreFailed {
+            // success
+            errOk = true
+        }
+        XCTAssertTrue(errOk, "Expected store failed error")
+
+        try await client.close()
+    }
+
+    func testPublishRemovesAckSubscription() async throws {
+        let bundle = Bundle.module
+        natsServer.start(
+            cfg: bundle.url(forResource: "jetstream", withExtension: "conf")!.relativePath)
+        logger.logLevel = .critical
+
+        let client = NatsClientOptions().url(URL(string: natsServer.clientURL)!).build()
+        try await client.connect()
+
+        let ctx = JetStreamContext(client: client)
+        _ = try await ctx.createStream(
+            cfg: StreamConfig(name: "test", subjects: ["foo"], maxMsgs: 5, discard: .new))
+
+        let baseline = client.connectionHandler?.subscriptionCount ?? -1
+
+        for i in 0..<5 {
+            _ = try await ctx.publish("foo", message: "\(i)".data(using: .utf8)!).wait()
+        }
+        // rejected as the stream is full
+        for i in 5..<10 {
+            _ = try? await ctx.publish("foo", message: "\(i)".data(using: .utf8)!).wait()
+        }
+        // no stream listens on the subject
+        _ = try? await ctx.publish("bar", message: "x".data(using: .utf8)!).wait()
+
+        XCTAssertEqual(
+            client.connectionHandler?.subscriptionCount, baseline,
+            "publish leaked its ack subscription")
+
+        try await client.close()
+    }
+
+    func testPublishWithMessageId() async throws {
+        let bundle = Bundle.module
+        natsServer.start(
+            cfg: bundle.url(forResource: "jetstream", withExtension: "conf")!.relativePath)
+        logger.logLevel = .critical
+
+        let client = NatsClientOptions().url(URL(string: natsServer.clientURL)!).build()
+        try await client.connect()
+
+        let ctx = JetStreamContext(client: client)
+        _ = try await ctx.createStream(cfg: StreamConfig(name: "test", subjects: ["foo"]))
+
+        var ack = try await ctx.publish(
+            "foo", message: "1".data(using: .utf8)!, options: PublishOptions(messageId: "a")
+        ).wait()
+        XCTAssertEqual(ack.seq, 1)
+        XCTAssertFalse(ack.duplicate)
+
+        // a duplicate is not stored again
+        ack = try await ctx.publish(
+            "foo", message: "2".data(using: .utf8)!, options: PublishOptions(messageId: "a")
+        ).wait()
+        XCTAssertEqual(ack.seq, 1)
+        XCTAssertTrue(ack.duplicate)
+
+        ack = try await ctx.publish(
+            "foo", message: "3".data(using: .utf8)!, options: PublishOptions(messageId: "b")
+        ).wait()
+        XCTAssertEqual(ack.seq, 2)
+        XCTAssertFalse(ack.duplicate)
+
+        try await client.close()
+    }
+
+    func testPublishWithExpectations() async throws {
+        let bundle = Bundle.module
+        natsServer.start(
+            cfg: bundle.url(forResource: "jetstream", withExtension: "conf")!.relativePath)
+        logger.logLevel = .critical
+
+        let client = NatsClientOptions().url(URL(string: natsServer.clientURL)!).build()
+        try await client.connect()
+
+        let ctx = JetStreamContext(client: client)
+        _ = try await ctx.createStream(cfg: StreamConfig(name: "test", subjects: ["foo.*"]))
+        let data = "data".data(using: .utf8)!
+
+        // the stream is empty
+        var ack = try await ctx.publish(
+            "foo.a", message: data,
+            options: PublishOptions(expectedStream: "test", expectedLastSequence: 0)
+        ).wait()
+        XCTAssertEqual(ack.seq, 1)
+
+        var errOk = false
+        do {
+            _ = try await ctx.publish(
+                "foo.a", message: data, options: PublishOptions(expectedStream: "other")
+            ).wait()
+        } catch JetStreamError.PublishError.streamNotMatch(_) {
+            // success
+            errOk = true
+        }
+        XCTAssertTrue(errOk, "Expected stream not match error")
+
+        errOk = false
+        do {
+            _ = try await ctx.publish(
+                "foo.a", message: data, options: PublishOptions(expectedLastSequence: 0)
+            ).wait()
+        } catch JetStreamError.PublishError.streamWrongLastSequence(_) {
+            // success
+            errOk = true
+        }
+        XCTAssertTrue(errOk, "Expected wrong last sequence error")
+
+        // there is no message on foo.b yet
+        ack = try await ctx.publish(
+            "foo.b", message: data, options: PublishOptions(expectedLastSubjectSequence: 0)
+        ).wait()
+        XCTAssertEqual(ack.seq, 2)
+
+        ack = try await ctx.publish(
+            "foo.a", message: data,
+            options: PublishOptions(expectedLastSequence: 2, expectedLastSubjectSequence: 1)
+        ).wait()
+        XCTAssertEqual(ack.seq, 3)
+
+        errOk = false
+        do {
+            _ = try await ctx.publish(
+                "foo.b", message: data, options: PublishOptions(expectedLastSubjectSequence: 1)
+            ).wait()
+        } catch JetStreamError.PublishError.streamWrongLastSequence(_) {
+            // success
+            errOk = true
+        }
+        XCTAssertTrue(errOk, "Expected wrong last subject sequence error")
+
+        ack = try await ctx.publish(
+            "foo.a", message: data, options: PublishOptions(messageId: "a")
+        ).wait()
+        XCTAssertEqual(ack.seq, 4)
+
+        ack = try await ctx.publish(
+            "foo.a", message: data,
+            options: PublishOptions(messageId: "b", expectedLastMessageId: "a")
+        ).wait()
+        XCTAssertEqual(ack.seq, 5)
+
+        errOk = false
+        do {
+            _ = try await ctx.publish(
+                "foo.a", message: data, options: PublishOptions(expectedLastMessageId: "a")
+            ).wait()
+        } catch JetStreamError.PublishError.streamWrongLastMessageId(_) {
+            // success
+            errOk = true
+        }
+        XCTAssertTrue(errOk, "Expected wrong last message ID error")
+
+        try await client.close()
+    }
+
+    func testPublishOptionsReplaceHeaders() async throws {
+        let bundle = Bundle.module
+        natsServer.start(
+            cfg: bundle.url(forResource: "jetstream", withExtension: "conf")!.relativePath)
+        logger.logLevel = .critical
+
+        let client = NatsClientOptions().url(URL(string: natsServer.clientURL)!).build()
+        try await client.connect()
+
+        let ctx = JetStreamContext(client: client)
+        let stream = try await ctx.createStream(
+            cfg: StreamConfig(name: "test", subjects: ["foo"]))
+        let data = "data".data(using: .utf8)!
+        let msgId = try NatsHeaderName("Nats-Msg-Id")
+        let custom = try NatsHeaderName("Custom")
+
+        var headers = NatsHeaderMap()
+        headers[msgId] = NatsHeaderValue("from-headers")
+        headers[custom] = NatsHeaderValue("value")
+        var ack = try await ctx.publish(
+            "foo", message: data, headers: headers,
+            options: PublishOptions(messageId: "from-options")
+        ).wait()
+        var msg = try await stream.getMessage(sequence: ack.seq)
+        XCTAssertEqual(msg?.headers?[msgId], NatsHeaderValue("from-options"))
+        XCTAssertEqual(msg?.headers?[custom], NatsHeaderValue("value"))
+
+        // without options the headers are sent as they are
+        ack = try await ctx.publish("foo", message: data, headers: headers).wait()
+        msg = try await stream.getMessage(sequence: ack.seq)
+        XCTAssertEqual(msg?.headers?[msgId], NatsHeaderValue("from-headers"))
+
+        ack = try await ctx.publish("foo", message: data).wait()
+        msg = try await stream.getMessage(sequence: ack.seq)
+        XCTAssertNil(msg?.headers)
+
+        try await client.close()
     }
 
     func testJetStreamNotEnabled() async throws {

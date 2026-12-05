@@ -62,21 +62,31 @@ public class JetStreamContext {
 
 extension JetStreamContext {
 
-    /// Publishes a message on a stream subjec without waiting  for acknowledgment from the server that the message has been successfully delivered.
+    /// Publishes a message on a stream subject without waiting for acknowledgment from the server that the message has been successfully delivered.
     ///
     /// - Parameters:
     ///   - subject: Subject on which the message will be published.
     ///   - message: NATS message payload.
-    ///   - headers:Optional set of message headers.
+    ///   - headers: Optional set of message headers.
+    ///   - options: Message ID and expectations the stream checks before it stores the message.
     ///
     /// - Returns: ``AckFuture`` allowing to await for the ack from the server.
     public func publish(
-        _ subject: String, message: Data, headers: NatsHeaderMap? = nil
+        _ subject: String, message: Data, headers: NatsHeaderMap? = nil,
+        options: PublishOptions = PublishOptions()
     ) async throws -> AckFuture {
-        // TODO(pp): add stream header options (expected seq etc)
         let inbox = client.newInbox()
         let sub = try await self.client.subscribe(subject: inbox)
-        try await self.client.publish(message, subject: subject, reply: inbox, headers: headers)
+        do {
+            // the ack is the only message on the inbox: the server ends the subscription after
+            // it, and the client removes it once the ack is read
+            try await sub.unsubscribe(after: 1)
+            try await self.client.publish(
+                message, subject: subject, reply: inbox, headers: options.headers(merging: headers))
+        } catch {
+            try? await sub.unsubscribe()
+            throw error
+        }
         return AckFuture(sub: sub, timeout: self.timeout)
     }
 
@@ -131,7 +141,83 @@ public struct JetStreamAPIResponse: Codable {
     public let error: JetStreamError.APIError
 }
 
-/// Used to await for response from ``JetStreamContext/publish(_:message:headers:)``
+/// Options for a message published with ``JetStreamContext/publish(_:message:headers:options:)``.
+///
+/// Each option that is set is sent as a header of the message, in place of a header of the same
+/// name in `headers`. When an expectation is not met, the stream does not store the message and
+/// ``AckFuture/wait()`` throws a ``JetStreamError/PublishError``.
+public struct PublishOptions: Equatable, Sendable {
+    /// Unique ID of the message, sent as `Nats-Msg-Id`.
+    /// The stream stores a message with a given ID only once within its
+    /// ``StreamConfig/duplicates`` window, 2 minutes by default: the ack of a duplicate has
+    /// ``Ack/duplicate`` set and the sequence of the message stored first.
+    public var messageId: String?
+
+    /// Expected name of the stream that stores the message, sent as `Nats-Expected-Stream`.
+    /// If it differs, ``AckFuture/wait()`` throws
+    /// ``JetStreamError/PublishError/streamNotMatch(_:)``.
+    public var expectedStream: String?
+
+    /// Expected sequence of the last message in the stream, 0 for an empty stream, sent as
+    /// `Nats-Expected-Last-Sequence`. If it differs, ``AckFuture/wait()`` throws
+    /// ``JetStreamError/PublishError/streamWrongLastSequence(_:)``.
+    public var expectedLastSequence: UInt64?
+
+    /// Expected sequence of the last message in the stream on the subject of this message, 0 when
+    /// there is none, sent as `Nats-Expected-Last-Subject-Sequence`. If it differs,
+    /// ``AckFuture/wait()`` throws ``JetStreamError/PublishError/streamWrongLastSequence(_:)``.
+    public var expectedLastSubjectSequence: UInt64?
+
+    /// Expected ID (``messageId``) of the last message in the stream, sent as
+    /// `Nats-Expected-Last-Msg-Id`. If it differs, ``AckFuture/wait()`` throws
+    /// ``JetStreamError/PublishError/streamWrongLastMessageId(_:)``.
+    public var expectedLastMessageId: String?
+
+    public init(
+        messageId: String? = nil,
+        expectedStream: String? = nil,
+        expectedLastSequence: UInt64? = nil,
+        expectedLastSubjectSequence: UInt64? = nil,
+        expectedLastMessageId: String? = nil
+    ) {
+        self.messageId = messageId
+        self.expectedStream = expectedStream
+        self.expectedLastSequence = expectedLastSequence
+        self.expectedLastSubjectSequence = expectedLastSubjectSequence
+        self.expectedLastMessageId = expectedLastMessageId
+    }
+
+    private enum Header {
+        static let messageId = try! NatsHeaderName("Nats-Msg-Id")
+        static let expectedStream = try! NatsHeaderName("Nats-Expected-Stream")
+        static let expectedLastSequence = try! NatsHeaderName("Nats-Expected-Last-Sequence")
+        static let expectedLastSubjectSequence = try! NatsHeaderName(
+            "Nats-Expected-Last-Subject-Sequence")
+        static let expectedLastMessageId = try! NatsHeaderName("Nats-Expected-Last-Msg-Id")
+    }
+
+    /// `headers` with the options set, or `headers` as they are when no option is set.
+    internal func headers(merging headers: NatsHeaderMap?) -> NatsHeaderMap? {
+        let options: [(NatsHeaderName, String?)] = [
+            (Header.messageId, messageId),
+            (Header.expectedStream, expectedStream),
+            (Header.expectedLastSequence, expectedLastSequence.map { String($0) }),
+            (Header.expectedLastSubjectSequence, expectedLastSubjectSequence.map { String($0) }),
+            (Header.expectedLastMessageId, expectedLastMessageId),
+        ]
+        let set = options.compactMap { name, value in value.map { (name, $0) } }
+        guard !set.isEmpty else {
+            return headers
+        }
+        var headers = headers ?? NatsHeaderMap()
+        for (name, value) in set {
+            headers[name] = NatsHeaderValue(value)
+        }
+        return headers
+    }
+}
+
+/// Used to await for response from ``JetStreamContext/publish(_:message:headers:options:)``
 public struct AckFuture {
     let sub: NatsSubscription
     let timeout: TimeInterval
@@ -141,7 +227,12 @@ public struct AckFuture {
     /// - Returns: Acknowledgement object returned by the server.
     ///
     /// > **Throws:**
-    /// > - ``JetStreamError/RequestError`` if the request timed out (client did not receive the ack in time) or
+    /// > - ``JetStreamError/RequestError/timeout`` if the client did not receive the ack in time.
+    /// > - ``JetStreamError/PublishError/streamNotFound`` if there is no stream for the subject.
+    /// > - ``JetStreamError/PublishError`` if the stream rejected the message because an
+    /// >   expectation set in its headers was not met, e.g. the last sequence.
+    /// > - ``JetStreamError/APIError`` if the stream rejected the message for another reason,
+    /// >   e.g. a limit reached with ``DiscardPolicy/new``.
     public func wait() async throws -> Ack {
         let response = try await withThrowingTaskGroup(
             of: NatsMessage?.self,
@@ -181,19 +272,21 @@ public struct AckFuture {
             throw JetStreamError.RequestError.emptyResponsePayload
         }
 
-        let ack = try decoder.decode(Response<Ack>.self, from: payload)
-        switch ack {
-        case .success(let ack):
-            return ack
-        case .error(let err):
-            if let publishErr = JetStreamError.PublishError(from: err.error) {
+        // the ack of a rejected message has the error next to the stream name and sequence 0,
+        // which decode as an Ack too
+        if let err = try decoder.decode(PubAckError.self, from: payload).error {
+            if let publishErr = JetStreamError.PublishError(from: err) {
                 throw publishErr
-            } else {
-                throw err.error
             }
+            throw err
         }
-
+        return try decoder.decode(Ack.self, from: payload)
     }
+}
+
+/// The error of an ack, set when the stream did not store the message.
+private struct PubAckError: Decodable {
+    let error: JetStreamError.APIError?
 }
 
 public struct Ack: Codable {
