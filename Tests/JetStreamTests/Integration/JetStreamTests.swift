@@ -22,6 +22,7 @@ class JetStreamTests: XCTestCase {
 
     static var allTests = [
         ("testJetStreamContext", testJetStreamContext),
+        ("testPublishRejected", testPublishRejected),
         ("testJetStreamNotEnabled", testJetStreamNotEnabled),
         ("testJetStreamNotEnabledForAccount", testJetStreamNotEnabledForAccount),
         ("testStreamCRUD", testStreamCRUD),
@@ -119,6 +120,49 @@ class JetStreamTests: XCTestCase {
 
         let js = JetStreamContext(client: client, domain: "ABC")
         _ = try await js.createStream(cfg: StreamConfig(name: "TEST", subjects: ["foo"]))
+    }
+
+    func testPublishRejected() async throws {
+        let bundle = Bundle.module
+        natsServer.start(
+            cfg: bundle.url(forResource: "jetstream", withExtension: "conf")!.relativePath)
+        logger.logLevel = .critical
+
+        let client = NatsClientOptions().url(URL(string: natsServer.clientURL)!).build()
+        try await client.connect()
+
+        let ctx = JetStreamContext(client: client)
+        _ = try await ctx.createStream(
+            cfg: StreamConfig(name: "test", subjects: ["foo"], maxMsgs: 1, discard: .new))
+
+        let ack = try await ctx.publish("foo", message: "1".data(using: .utf8)!).wait()
+        XCTAssertEqual(ack.seq, 1)
+
+        // the server acknowledges a rejected message with an error, the stream name and
+        // sequence 0
+        var headers = NatsHeaderMap()
+        headers[try NatsHeaderName("Nats-Expected-Last-Sequence")] = NatsHeaderValue("5")
+        var errOk = false
+        do {
+            _ = try await ctx.publish("foo", message: "2".data(using: .utf8)!, headers: headers)
+                .wait()
+        } catch JetStreamError.PublishError.streamWrongLastSequence(_) {
+            // success
+            errOk = true
+        }
+        XCTAssertTrue(errOk, "Expected wrong last sequence error")
+
+        // the stream is full and discards new messages
+        errOk = false
+        do {
+            _ = try await ctx.publish("foo", message: "2".data(using: .utf8)!).wait()
+        } catch let err as JetStreamError.APIError where err.errorCode == .streamStoreFailed {
+            // success
+            errOk = true
+        }
+        XCTAssertTrue(errOk, "Expected store failed error")
+
+        try await client.close()
     }
 
     func testJetStreamNotEnabled() async throws {
