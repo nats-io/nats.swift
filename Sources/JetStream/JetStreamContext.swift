@@ -76,7 +76,16 @@ extension JetStreamContext {
         // TODO(pp): add stream header options (expected seq etc)
         let inbox = client.newInbox()
         let sub = try await self.client.subscribe(subject: inbox)
-        try await self.client.publish(message, subject: subject, reply: inbox, headers: headers)
+        do {
+            // the ack is the only message on the inbox: the server ends the subscription after
+            // it, and the client removes it once the ack is read
+            try await sub.unsubscribe(after: 1)
+            try await self.client.publish(
+                message, subject: subject, reply: inbox, headers: headers)
+        } catch {
+            try? await sub.unsubscribe()
+            throw error
+        }
         return AckFuture(sub: sub, timeout: self.timeout)
     }
 
@@ -141,7 +150,12 @@ public struct AckFuture {
     /// - Returns: Acknowledgement object returned by the server.
     ///
     /// > **Throws:**
-    /// > - ``JetStreamError/RequestError`` if the request timed out (client did not receive the ack in time) or
+    /// > - ``JetStreamError/RequestError/timeout`` if the client did not receive the ack in time.
+    /// > - ``JetStreamError/PublishError/streamNotFound`` if there is no stream for the subject.
+    /// > - ``JetStreamError/PublishError`` if the stream rejected the message because an
+    /// >   expectation set in its headers was not met, e.g. the last sequence.
+    /// > - ``JetStreamError/APIError`` if the stream rejected the message for another reason,
+    /// >   e.g. a limit reached with ``DiscardPolicy/new``.
     public func wait() async throws -> Ack {
         let response = try await withThrowingTaskGroup(
             of: NatsMessage?.self,
@@ -181,19 +195,21 @@ public struct AckFuture {
             throw JetStreamError.RequestError.emptyResponsePayload
         }
 
-        let ack = try decoder.decode(Response<Ack>.self, from: payload)
-        switch ack {
-        case .success(let ack):
-            return ack
-        case .error(let err):
-            if let publishErr = JetStreamError.PublishError(from: err.error) {
+        // the ack of a rejected message has the error next to the stream name and sequence 0,
+        // which decode as an Ack too
+        if let err = try decoder.decode(PubAckError.self, from: payload).error {
+            if let publishErr = JetStreamError.PublishError(from: err) {
                 throw publishErr
-            } else {
-                throw err.error
             }
+            throw err
         }
-
+        return try decoder.decode(Ack.self, from: payload)
     }
+}
+
+/// The error of an ack, set when the stream did not store the message.
+private struct PubAckError: Decodable {
+    let error: JetStreamError.APIError?
 }
 
 public struct Ack: Codable {
