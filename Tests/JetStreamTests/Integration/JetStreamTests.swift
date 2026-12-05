@@ -26,6 +26,7 @@ class JetStreamTests: XCTestCase {
         ("testJetStreamNotEnabledForAccount", testJetStreamNotEnabledForAccount),
         ("testStreamCRUD", testStreamCRUD),
         ("testStreamConfig", testStreamConfig),
+        ("testStreamSourceStartTime", testStreamSourceStartTime),
         ("testStreamInfo", testStreamInfo),
         ("testStreamInfoDeletedDetails", testStreamInfoDeletedDetails),
         ("testListStreams", testListStreams),
@@ -278,6 +279,55 @@ class JetStreamTests: XCTestCase {
         cfg.metadata = stream.info.config.metadata
 
         XCTAssertEqual(stream.info.config, cfg)
+    }
+
+    func testStreamSourceStartTime() async throws {
+        let bundle = Bundle.module
+        natsServer.start(
+            cfg: bundle.url(forResource: "jetstream", withExtension: "conf")!.relativePath)
+        logger.logLevel = .critical
+
+        let client = NatsClientOptions().url(URL(string: natsServer.clientURL)!).build()
+        try await client.connect()
+
+        let ctx = JetStreamContext(client: client)
+        _ = try await ctx.createStream(cfg: StreamConfig(name: "origin", subjects: ["foo"]))
+
+        let startTime = Date(timeIntervalSince1970: 1_700_000_000.5)
+        var stream = try await ctx.createStream(
+            cfg: StreamConfig(
+                name: "mirror", mirror: StreamSource(name: "origin", optStartTime: startTime)))
+        XCTAssertEqual(stream.info.config.mirror?.optStartTime, startTime)
+
+        let response = try await client.request(Data(), subject: "$JS.API.STREAM.INFO.mirror")
+        let info = String(data: response.payload!, encoding: .utf8)!
+        XCTAssertTrue(info.contains("\"opt_start_time\":\"2023-11-14T22:13:20.5Z\""), info)
+
+        // the server refuses to change the mirror of a stream, start time included
+        var cfg = stream.info.config
+        cfg.description = "updated"
+        stream = try await ctx.updateStream(cfg: cfg)
+        XCTAssertEqual(stream.info.config.description, "updated")
+        XCTAssertEqual(stream.info.config.mirror?.optStartTime, startTime)
+
+        // start times as other clients set them
+        let startTimes = [
+            ("nanoseconds", "2023-11-14T22:13:20.250000001Z", 1_700_000_000.25),
+            ("seconds", "2023-11-14T22:13:20Z", 1_700_000_000),
+        ]
+        for (name, time, expected) in startTimes {
+            let request = """
+                {"name": "\(name)", "sources": [{"name": "origin", "opt_start_time": "\(time)"}]}
+                """
+            _ = try await client.request(
+                request.data(using: .utf8)!, subject: "$JS.API.STREAM.CREATE.\(name)")
+            let sourced = try await ctx.getStream(name: name)
+            XCTAssertEqual(
+                sourced?.info.config.sources?.first?.optStartTime,
+                Date(timeIntervalSince1970: expected))
+        }
+
+        try await client.close()
     }
 
     func testStreamInfo() async throws {

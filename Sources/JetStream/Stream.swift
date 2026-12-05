@@ -744,7 +744,7 @@ public struct StreamSource: Codable, Equatable {
     /// Sequence number to start sourcing from.
     public let optStartSeq: UInt64?
 
-    // Timestamp of messages to start sourcing from.
+    /// Timestamp of messages to start sourcing from, sent to the server with millisecond precision.
     public let optStartTime: Date?
 
     /// Subject filter to replicate only matching messages.
@@ -776,6 +776,56 @@ public struct StreamSource: Codable, Equatable {
         case filterSubject = "filter_subject"
         case subjectTransforms = "subject_transforms"
         case external
+    }
+
+    // the server reads and writes the start time as an RFC 3339 string, not as the number a
+    // Date is encoded to by default
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.name = try container.decode(String.self, forKey: .name)
+        self.optStartSeq = try container.decodeIfPresent(UInt64.self, forKey: .optStartSeq)
+        if let time = try container.decodeIfPresent(String.self, forKey: .optStartTime) {
+            guard let date = Self.date(rfc3339: time) else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .optStartTime, in: container,
+                    debugDescription: "not an RFC 3339 time: \(time)")
+            }
+            self.optStartTime = date
+        } else {
+            self.optStartTime = nil
+        }
+        self.filterSubject = try container.decodeIfPresent(String.self, forKey: .filterSubject)
+        self.subjectTransforms = try container.decodeIfPresent(
+            [SubjectTransformConfig].self, forKey: .subjectTransforms)
+        self.external = try container.decodeIfPresent(ExternalStream.self, forKey: .external)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(name, forKey: .name)
+        try container.encodeIfPresent(optStartSeq, forKey: .optStartSeq)
+        try container.encodeIfPresent(optStartTime.map(Self.rfc3339), forKey: .optStartTime)
+        try container.encodeIfPresent(filterSubject, forKey: .filterSubject)
+        try container.encodeIfPresent(subjectTransforms, forKey: .subjectTransforms)
+        try container.encodeIfPresent(external, forKey: .external)
+    }
+
+    private static func rfc3339(_ date: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter.string(from: date)
+    }
+
+    /// The time of an RFC 3339 string with a fraction of a second, as the server writes it up to
+    /// nanoseconds, or without one, as it writes a whole second.
+    private static func date(rfc3339 time: String) -> Date? {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = formatter.date(from: time) {
+            return date
+        }
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter.date(from: time)
     }
 }
 
