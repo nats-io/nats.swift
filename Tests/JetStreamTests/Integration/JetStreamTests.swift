@@ -14,15 +14,17 @@
 import JetStream
 import Logging
 import NIO
-import Nats
 import NatsServer
 import XCTest
+
+@testable import Nats
 
 class JetStreamTests: XCTestCase {
 
     static var allTests = [
         ("testJetStreamContext", testJetStreamContext),
         ("testPublishRejected", testPublishRejected),
+        ("testPublishRemovesAckSubscription", testPublishRemovesAckSubscription),
         ("testJetStreamNotEnabled", testJetStreamNotEnabled),
         ("testJetStreamNotEnabledForAccount", testJetStreamNotEnabledForAccount),
         ("testStreamCRUD", testStreamCRUD),
@@ -161,6 +163,38 @@ class JetStreamTests: XCTestCase {
             errOk = true
         }
         XCTAssertTrue(errOk, "Expected store failed error")
+
+        try await client.close()
+    }
+
+    func testPublishRemovesAckSubscription() async throws {
+        let bundle = Bundle.module
+        natsServer.start(
+            cfg: bundle.url(forResource: "jetstream", withExtension: "conf")!.relativePath)
+        logger.logLevel = .critical
+
+        let client = NatsClientOptions().url(URL(string: natsServer.clientURL)!).build()
+        try await client.connect()
+
+        let ctx = JetStreamContext(client: client)
+        _ = try await ctx.createStream(
+            cfg: StreamConfig(name: "test", subjects: ["foo"], maxMsgs: 5, discard: .new))
+
+        let baseline = client.connectionHandler?.subscriptionCount ?? -1
+
+        for i in 0..<5 {
+            _ = try await ctx.publish("foo", message: "\(i)".data(using: .utf8)!).wait()
+        }
+        // rejected as the stream is full
+        for i in 5..<10 {
+            _ = try? await ctx.publish("foo", message: "\(i)".data(using: .utf8)!).wait()
+        }
+        // no stream listens on the subject
+        _ = try? await ctx.publish("bar", message: "x".data(using: .utf8)!).wait()
+
+        XCTAssertEqual(
+            client.connectionHandler?.subscriptionCount, baseline,
+            "publish leaked its ack subscription")
 
         try await client.close()
     }

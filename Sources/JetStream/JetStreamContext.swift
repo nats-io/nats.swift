@@ -76,7 +76,16 @@ extension JetStreamContext {
         // TODO(pp): add stream header options (expected seq etc)
         let inbox = client.newInbox()
         let sub = try await self.client.subscribe(subject: inbox)
-        try await self.client.publish(message, subject: subject, reply: inbox, headers: headers)
+        do {
+            // the ack is the only message on the inbox: the server ends the subscription after
+            // it, and the client removes it once the ack is read
+            try await sub.unsubscribe(after: 1)
+            try await self.client.publish(
+                message, subject: subject, reply: inbox, headers: headers)
+        } catch {
+            try? await sub.unsubscribe()
+            throw error
+        }
         return AckFuture(sub: sub, timeout: self.timeout)
     }
 
