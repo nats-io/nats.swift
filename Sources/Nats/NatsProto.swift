@@ -17,34 +17,23 @@ import NIO
 internal struct NatsOperation: RawRepresentable, Hashable {
     let rawValue: String
 
-    static let connect = NatsOperation(rawValue: "CONNECT")
-    static let subscribe = NatsOperation(rawValue: "SUB")
-    static let unsubscribe = NatsOperation(rawValue: "UNSUB")
-    static let publish = NatsOperation(rawValue: "PUB")
-    static let hpublish = NatsOperation(rawValue: "HPUB")
-    static let message = NatsOperation(rawValue: "MSG")
-    static let hmessage = NatsOperation(rawValue: "HMSG")
-    static let info = NatsOperation(rawValue: "INFO")
-    static let ok = NatsOperation(rawValue: "+OK")
-    static let error = NatsOperation(rawValue: "-ERR")
-    static let ping = NatsOperation(rawValue: "PING")
-    static let pong = NatsOperation(rawValue: "PONG")
-
-    var rawBytes: String.UTF8View {
-        self.rawValue.utf8
-    }
-
-    static func allOperations() -> [NatsOperation] {
-        return [
-            .connect, .subscribe, .unsubscribe, .publish, .message, .hmessage, .info, .ok, .error,
-            .ping, .pong,
-        ]
-    }
+    static let connect = Self(rawValue: "CONNECT")
+    static let subscribe = Self(rawValue: "SUB")
+    static let unsubscribe = Self(rawValue: "UNSUB")
+    static let publish = Self(rawValue: "PUB")
+    static let hpublish = Self(rawValue: "HPUB")
+    static let message = Self(rawValue: "MSG")
+    static let hmessage = Self(rawValue: "HMSG")
+    static let info = Self(rawValue: "INFO")
+    static let ok = Self(rawValue: "+OK")
+    static let error = Self(rawValue: "-ERR")
+    static let ping = Self(rawValue: "PING")
+    static let pong = Self(rawValue: "PONG")
 }
 
 enum ServerOp {
     case ok
-    case info(ServerInfo)
+    indirect case info(ServerInfo)
     case ping
     case pong
     case error(NatsError.ServerError)
@@ -52,45 +41,94 @@ enum ServerOp {
     case hMessage(HMessageInbound)
 
     static func parse(from msg: Data) throws -> ServerOp {
-        guard msg.count > 2 else {
-            throw NatsError.ProtocolError.parserFailure(
-                "unable to parse inbound message: \(String(decoding: msg, as: UTF8.self))")
-        }
-        guard let msgType = msg.getMessageType() else {
-            throw NatsError.ProtocolError.invalidOperation(String(decoding: msg, as: UTF8.self))
-        }
-        switch msgType {
-        case .message:
-            return try message(MessageInbound.parse(data: msg))
-        case .hmessage:
-            return try hMessage(HMessageInbound.parse(data: msg))
-        case .info:
-            do {
-                return try info(ServerInfo.parse(data: msg))
-            } catch {
-                throw NatsError.ProtocolError.parserFailure("INFO does not parse: \(error)")
+        return try msg.withUnsafeBytes { rawBuffer in
+            guard let rawBase = rawBuffer.baseAddress, 0 < rawBuffer.count else {
+                throw NatsError.ProtocolError.parserFailure("unable to parse inbound message: ")
             }
-        case .ok:
-            return ok
-        case .error:
-            if let errMsg = msg.removePrefix(Data(NatsOperation.error.rawBytes)).toString() {
-                return error(NatsError.ServerError(errMsg))
+            let base = rawBase.assumingMemoryBound(to: UInt8.self)
+            let parsed = try NatsFrameParser.parseControlLine(
+                base: base,
+                lineStart: 0,
+                lineEnd: rawBuffer.count
+            )
+            switch parsed {
+            case .serverOp(let op):
+                return op
+            case .messageHeader(
+                let subjectStart,
+                let subjectCount,
+                let sid,
+                let replyStart,
+                let replyCount,
+                let hasReply,
+                let length
+            ):
+                let subject = NatsFrameParser.decodeUTF8Slice(
+                    base: base,
+                    start: subjectStart,
+                    count: subjectCount
+                )
+                let reply: String? =
+                    if hasReply {
+                        NatsFrameParser.decodeUTF8Slice(
+                            base: base,
+                            start: replyStart,
+                            count: replyCount
+                        )
+                    } else {
+                        nil
+                    }
+                return .message(
+                    MessageInbound(
+                        subject: subject,
+                        sid: sid,
+                        reply: reply,
+                        payload: nil,
+                        length: length
+                    )
+                )
+            case .hMessageHeader(
+                let subjectStart,
+                let subjectCount,
+                let sid,
+                let replyStart,
+                let replyCount,
+                let hasReply,
+                let headersLength,
+                let length
+            ):
+                let subject = NatsFrameParser.decodeUTF8Slice(
+                    base: base,
+                    start: subjectStart,
+                    count: subjectCount
+                )
+                let reply: String? =
+                    if hasReply {
+                        NatsFrameParser.decodeUTF8Slice(
+                            base: base,
+                            start: replyStart,
+                            count: replyCount
+                        )
+                    } else {
+                        nil
+                    }
+                return .hMessage(
+                    HMessageInbound(
+                        subject: subject,
+                        sid: sid,
+                        reply: reply,
+                        payload: nil,
+                        headers: NatsHeaderMap(),
+                        headersLength: headersLength,
+                        length: length
+                    )
+                )
             }
-            return error(NatsError.ServerError("unexpected error"))
-        case .ping:
-            return ping
-        case .pong:
-            return pong
-        default:
-            throw NatsError.ProtocolError.invalidOperation(
-                "unknown server op: \(String(decoding: msg, as: UTF8.self))")
         }
     }
 }
 
 internal struct HMessageInbound: Equatable {
-    private static let newline = UInt8(ascii: "\n")
-    private static let space = UInt8(ascii: " ")
     var subject: String
     var sid: UInt64
     var reply: String?
@@ -100,103 +138,14 @@ internal struct HMessageInbound: Equatable {
     var length: Int
     var status: StatusCode?
     var description: String?
-
-    // Parse the operation syntax: HMSG <subject> <sid> [reply-to]
-    internal static func parse(data: Data) throws -> HMessageInbound {
-        let protoComponents =
-            data
-            .dropFirst(NatsOperation.hmessage.rawValue.count)  // Assuming msg starts with "HMSG "
-            .split(separator: space)
-            .filter { !$0.isEmpty }
-
-        let parseArgs: ((Data, Data, Data?, Data, Data) throws -> HMessageInbound) = {
-            subjectData, sidData, replyData, lengthHeaders, lengthData in
-            let subject = String(decoding: subjectData, as: UTF8.self)
-            guard let sid = UInt64(String(decoding: sidData, as: UTF8.self)) else {
-                throw NatsError.ProtocolError.parserFailure(
-                    "unable to parse subscription ID as number")
-            }
-            var replySubject: String? = nil
-            if let replyData = replyData {
-                replySubject = String(decoding: replyData, as: UTF8.self)
-            }
-            guard let headersLength = Int(String(decoding: lengthHeaders, as: UTF8.self)),
-                let length = Int(String(decoding: lengthData, as: UTF8.self)),
-                headersLength >= 0, headersLength <= length
-            else {
-                throw NatsError.ProtocolError.parserFailure("invalid message size")
-            }
-            return HMessageInbound(
-                subject: subject, sid: sid, reply: replySubject, payload: nil,
-                headers: NatsHeaderMap(),
-                headersLength: headersLength, length: length)
-        }
-
-        var msg: HMessageInbound
-        switch protoComponents.count {
-        case 4:
-            msg = try parseArgs(
-                protoComponents[0], protoComponents[1], nil, protoComponents[2],
-                protoComponents[3])
-        case 5:
-            msg = try parseArgs(
-                protoComponents[0], protoComponents[1], protoComponents[2], protoComponents[3],
-                protoComponents[4])
-        default:
-            throw NatsError.ProtocolError.parserFailure("unable to parse inbound message header")
-        }
-        return msg
-    }
 }
 
-// TODO(pp): add headers and HMSG parsing
 internal struct MessageInbound: Equatable {
-    private static let newline = UInt8(ascii: "\n")
-    private static let space = UInt8(ascii: " ")
     var subject: String
     var sid: UInt64
     var reply: String?
     var payload: Data?
     var length: Int
-
-    // Parse the operation syntax: MSG <subject> <sid> [reply-to]
-    internal static func parse(data: Data) throws -> MessageInbound {
-        let protoComponents =
-            data
-            .dropFirst(NatsOperation.message.rawValue.count)  // Assuming msg starts with "MSG "
-            .split(separator: space)
-            .filter { !$0.isEmpty }
-
-        let parseArgs: ((Data, Data, Data?, Data) throws -> MessageInbound) = {
-            subjectData, sidData, replyData, lengthData in
-            let subject = String(decoding: subjectData, as: UTF8.self)
-            guard let sid = UInt64(String(decoding: sidData, as: UTF8.self)) else {
-                throw NatsError.ProtocolError.parserFailure(
-                    "unable to parse subscription ID as number")
-            }
-            var replySubject: String? = nil
-            if let replyData = replyData {
-                replySubject = String(decoding: replyData, as: UTF8.self)
-            }
-            guard let length = Int(String(decoding: lengthData, as: UTF8.self)), length >= 0 else {
-                throw NatsError.ProtocolError.parserFailure("invalid message size")
-            }
-            return MessageInbound(
-                subject: subject, sid: sid, reply: replySubject, payload: nil, length: length)
-        }
-
-        var msg: MessageInbound
-        switch protoComponents.count {
-        case 3:
-            msg = try parseArgs(protoComponents[0], protoComponents[1], nil, protoComponents[2])
-        case 4:
-            msg = try parseArgs(
-                protoComponents[0], protoComponents[1], protoComponents[2], protoComponents[3])
-        default:
-            throw NatsError.ProtocolError.parserFailure("unable to parse inbound message header")
-        }
-        return msg
-    }
 }
 
 /// Struct representing server information in NATS.
@@ -239,8 +188,6 @@ struct ServerInfo: Codable, Equatable {
         return _lameDuckMode ?? false
     }
 
-    private static let prefix = NatsOperation.info.rawValue.data(using: .utf8)!
-
     private enum CodingKeys: String, CodingKey {
         case serverId = "server_id"
         case serverName = "server_name"
@@ -261,11 +208,6 @@ struct ServerInfo: Codable, Equatable {
         case _lameDuckMode = "ldm"
     }
 
-    internal static func parse(data: Data) throws -> ServerInfo {
-        let info = data.removePrefix(prefix)
-        return try JSONDecoder().decode(self, from: info)
-    }
-
     /// Whether a server whose INFO has `version` sends another INFO after the first PONG,
     /// which nats-server does from 2.12.0 on. As nats-server compares versions, only the three
     /// numbers count, so a pre-release counts as its release. A version whose part before any
@@ -279,7 +221,7 @@ struct ServerInfo: Codable, Equatable {
         else {
             return false
         }
-        return (major, minor, patch) >= (2, 12, 0)
+        return (2, 12, 0) <= (major, minor, patch)
     }
 }
 

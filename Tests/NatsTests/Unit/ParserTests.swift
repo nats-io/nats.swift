@@ -37,6 +37,15 @@ class ParserTests: XCTestCase {
         ("testWebsocketTextFrameIsAnError", testWebsocketTextFrameIsAnError),
         ("testWebsocketContinuationFrameIsAnError", testWebsocketContinuationFrameIsAnError),
         ("testSendsInfoAfterFirstPong", testSendsInfoAfterFirstPong),
+        (
+            "testByteBufferStreamingEverySingleByteBoundary",
+            testByteBufferStreamingEverySingleByteBoundary
+        ),
+        (
+            "testParseControlLineRepliesOverflowsAndErrors",
+            testParseControlLineRepliesOverflowsAndErrors
+        ),
+        ("testParseInitialInfoLine", testParseInitialInfoLine),
     ]
 
     override func setUp() {
@@ -402,6 +411,181 @@ class ParserTests: XCTestCase {
             "2..12.0", "2.12.-1",
         ] {
             XCTAssertFalse(ServerInfo.sendsInfoAfterFirstPong(version: version), version)
+        }
+    }
+
+    func testByteBufferStreamingEverySingleByteBoundary() throws {
+        let headerBlock = "NATS/1.0 200 OK\r\nX-Key: alpha\r\nX-Key: beta\r\n\r\n"
+        let headerLen = headerBlock.utf8.count
+        let hmsgPayload = "hbody"
+        let hmsgTotalLen = headerLen + hmsgPayload.utf8.count
+
+        let infoJson =
+            #"{"server_id":"S1","server_name":"N1","host":"127.0.0.1","port":4222,"#
+            + #""version":"2.12.0","max_payload":1048576,"proto":1,"go":"go1.23","#
+            + #""client_ip":"127.0.0.1","headers":true}"#
+
+        let wireStream =
+            "MSG foo.bar 1 7\r\nhe\r\nllo\r\n"
+            + "MSG empty.subj\t2  _INBOX.reply  0\r\n\r\n"
+            + "HMSG h.subj 3 _INBOX.hreply \(headerLen) \(hmsgTotalLen)\r\n\(headerBlock)\(hmsgPayload)\r\n"
+            + "+OK\r\n"
+            + "PING\r\n"
+            + "PONG\r\n"
+            + "INFO \(infoJson)\r\n"
+            + "-ERR 'Stale Connection'\r\n"
+
+        let streamBytes = Array(wireStream.utf8)
+        let fullResult = try Data(streamBytes).parseOutMessages()
+        XCTAssertNil(fullResult.remainder)
+        XCTAssertEqual(fullResult.ops.count, 8)
+
+        let allocator = ByteBufferAllocator()
+        for chunkSize in [1, 2, 3, 7, 19, 64] {
+            var buffer = allocator.buffer(capacity: 32)
+            var streamedOps: [ServerOp] = []
+            var offset = 0
+
+            while offset < streamBytes.count {
+                let remaining = streamBytes.count - offset
+                let step = if chunkSize < remaining { chunkSize } else { remaining }
+                buffer.writeBytes(streamBytes[offset..<(offset + step)])
+                offset += step
+
+                try buffer.parseInboundFrames { op in
+                    streamedOps.append(op)
+                    return true
+                }
+                if 0 < buffer.readableBytes {
+                    buffer.discardReadBytes()
+                }
+            }
+
+            XCTAssertEqual(buffer.readableBytes, 0, "chunkSize=\(chunkSize)")
+            XCTAssertEqual(streamedOps.count, fullResult.ops.count, "chunkSize=\(chunkSize)")
+
+            guard streamedOps.count == 8 else {
+                continue
+            }
+            if case .message(let m0) = streamedOps[0] {
+                XCTAssertEqual(m0.subject, "foo.bar")
+                XCTAssertEqual(m0.sid, 1)
+                XCTAssertNil(m0.reply)
+                XCTAssertEqual(m0.payload, Data("he\r\nllo".utf8))
+            } else {
+                XCTFail("expected MSG at index 0")
+            }
+
+            if case .message(let m1) = streamedOps[1] {
+                XCTAssertEqual(m1.subject, "empty.subj")
+                XCTAssertEqual(m1.sid, 2)
+                XCTAssertEqual(m1.reply, "_INBOX.reply")
+                XCTAssertNil(m1.payload)
+                XCTAssertEqual(m1.length, 0)
+            } else {
+                XCTFail("expected empty MSG at index 1")
+            }
+
+            if case .hMessage(let hm) = streamedOps[2] {
+                XCTAssertEqual(hm.subject, "h.subj")
+                XCTAssertEqual(hm.sid, 3)
+                XCTAssertEqual(hm.reply, "_INBOX.hreply")
+                XCTAssertEqual(hm.status, StatusCode.ok)
+                XCTAssertEqual(hm.description, "OK")
+                XCTAssertEqual(hm.payload, Data("hbody".utf8))
+                XCTAssertEqual(
+                    hm.headers.getAll(try NatsHeaderName("X-Key")),
+                    [NatsHeaderValue("alpha"), NatsHeaderValue("beta")]
+                )
+            } else {
+                XCTFail("expected HMSG at index 2")
+            }
+
+            if case .info(let parsedInfo) = streamedOps[6] {
+                XCTAssertEqual(parsedInfo.serverId, "S1")
+                XCTAssertEqual(parsedInfo.version, "2.12.0")
+            } else {
+                XCTFail("expected INFO at index 6")
+            }
+
+            if case .error(let serverErr) = streamedOps[7] {
+                XCTAssertEqual(serverErr, .staleConnection)
+            } else {
+                XCTFail("expected -ERR at index 7")
+            }
+        }
+    }
+
+    func testParseControlLineRepliesOverflowsAndErrors() throws {
+        let invalidInputs = [
+            "MSG\r\n",
+            "MSG foo\r\n",
+            "MSG foo 1\r\n",
+            "MSG foo 1 r 5 extra\r\n",
+            "MSG foo not_a_sid 5\r\nhello\r\n",
+            "MSG foo -1 5\r\nhello\r\n",
+            "MSG foo 18446744073709551616 5\r\nhello\r\n",
+            "MSG foo 1 9223372036854775808\r\nhello\r\n",
+            "HMSG\r\n",
+            "HMSG foo 1 12\r\n",
+            "HMSG foo 1 r 12 12 extra\r\n",
+            "HMSG foo 18446744073709551616 12 12\r\n",
+            "HMSG foo 1 9223372036854775808 12\r\n",
+            "HMSG foo 1 12 9223372036854775808\r\n",
+            "+OKAY\r\n",
+            "PINGX\r\n",
+            "PONGY\r\n",
+            "INFOZ {}\r\n",
+            "-ERRX 'bad'\r\n",
+            "MSGX foo 1 5\r\n",
+            "HMSGX foo 1 12 12\r\n",
+        ]
+
+        for input in invalidInputs {
+            XCTAssertThrowsError(try Data(input.utf8).parseOutMessages(), input)
+        }
+
+        // Malformed INFO must be skipped when onInfoThatDoesNotParse is provided.
+        var skippedErrors = 0
+        let streamWithBadInfo = Data("INFO {broken\r\nMSG ok.subj 9 2\r\nhi\r\nPING\r\n".utf8)
+        let parsed = try streamWithBadInfo.parseOutMessages { _ in
+            skippedErrors += 1
+        }
+        XCTAssertEqual(skippedErrors, 1)
+        XCTAssertNil(parsed.remainder)
+        XCTAssertEqual(parsed.ops.count, 2)
+    }
+
+    func testParseInitialInfoLine() throws {
+        let incomplete = Data("INFO {\"server_id\":\"S1\"".utf8)
+        incomplete.withUnsafeBytes { raw in
+            XCTAssertNil(NatsFrameParser.parseInitialInfoLine(in: raw))
+        }
+
+        let nonInfo = Data("PING\r\n".utf8)
+        nonInfo.withUnsafeBytes { raw in
+            let outcome = NatsFrameParser.parseInitialInfoLine(in: raw)
+            XCTAssertNotNil(outcome)
+            if case .failure(let err)? = outcome?.result {
+                XCTAssertEqual(
+                    err,
+                    .parserFailure("expected INFO as the first line from the server")
+                )
+            } else {
+                XCTFail("expected failure when first line is not INFO")
+            }
+        }
+
+        let infoLine =
+            #"INFO {"server_id":"S1","server_name":"N1","host":"127.0.0.1","port":4222,"#
+            + #""version":"2.12.0","max_payload":1048576,"proto":1,"go":"go1.23","#
+            + #""client_ip":"127.0.0.1","headers":true}"# + "\r\n"
+        let combined = Data((infoLine + "PING\r\n").utf8)
+        try combined.withUnsafeBytes { raw in
+            let outcome = try XCTUnwrap(NatsFrameParser.parseInitialInfoLine(in: raw))
+            XCTAssertEqual(outcome.consumedBytes, infoLine.utf8.count)
+            let info = try outcome.result.get()
+            XCTAssertEqual(info.serverId, "S1")
         }
     }
 }
