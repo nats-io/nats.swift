@@ -11,6 +11,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import Dispatch
 import Foundation
 import NIO
 import NIOConcurrencyHelpers
@@ -102,8 +103,9 @@ final class BatchBufferTests: XCTestCase {
         description: String,
         predicate: () async -> Bool
     ) async throws {
-        let deadline = ContinuousClock.now + .seconds(1 * 3)
-        while ContinuousClock.now < deadline {
+        let timeoutNanos: UInt64 = 3 * 1_000_000_000
+        let deadlineNanos = DispatchTime.now().uptimeNanoseconds + timeoutNanos
+        while DispatchTime.now().uptimeNanoseconds < deadlineNanos {
             if await predicate() {
                 return
             }

@@ -14,6 +14,14 @@
 import Foundation
 import NIOCore
 
+#if canImport(Darwin)
+    import Darwin
+#elseif canImport(Glibc)
+    import Glibc
+#elseif canImport(Musl)
+    import Musl
+#endif
+
 internal enum NatsFrameParser {
     private struct ControlTokens {
         var t0Start = 0

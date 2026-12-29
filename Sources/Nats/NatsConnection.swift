@@ -22,6 +22,10 @@ import NIOSSL
 import NIOWebSocket
 import NKeys
 
+#if canImport(FoundationNetworking)
+    import FoundationNetworking
+#endif
+
 final class ConnectionHandler: ChannelInboundHandler, Sendable {
     let lang = "Swift"
     let version = "0.0.1"
