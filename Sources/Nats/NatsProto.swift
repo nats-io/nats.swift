@@ -229,7 +229,7 @@ enum ClientOp: Sendable {
     case publish((subject: String, reply: String?, payload: Data?, headers: NatsHeaderMap?))
     case subscribe((sid: UInt64, subject: String, queue: String?))
     case unsubscribe((sid: UInt64, max: UInt64?))
-    case connect(ConnectInfo)
+    indirect case connect(ConnectInfo)
     case ping
     case pong
 }

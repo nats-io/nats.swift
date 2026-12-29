@@ -431,17 +431,44 @@ public struct NatsHeaderMap: Equatable, Sendable {
         return total
     }
 
-    internal func write(to buffer: inout ByteBuffer) {
-        buffer.writeStaticString("NATS/1.0\r\n")
+    @inline(__always)
+    internal func writeBytes(to dest: UnsafeMutablePointer<UInt8>) -> Int {
+        dest[0] = 0x4E  // N
+        dest[1] = 0x41  // A
+        dest[2] = 0x54  // T
+        dest[3] = 0x53  // S
+        dest[4] = 0x2F  // /
+        dest[5] = 0x31  // 1
+        dest[6] = 0x2E  // .
+        dest[7] = 0x30  // 0
+        dest[8] = 0x0D  // \r
+        dest[9] = 0x0A  // \n
+        var offset = 10
         for (name, values) in inner {
             for value in values {
-                buffer.writeString(name.description)
-                buffer.writeInteger(UInt8(ascii: ":"))
-                buffer.writeString(value.description)
-                buffer.writeStaticString("\r\n")
+                offset += copyUTF8StringBytes(name.description, to: dest + offset)
+                dest[offset] = 0x3A  // :
+                offset += 1
+                offset += copyUTF8StringBytes(value.description, to: dest + offset)
+                dest[offset] = 0x0D  // \r
+                dest[offset + 1] = 0x0A  // \n
+                offset += 2
             }
         }
-        buffer.writeStaticString("\r\n")
+        dest[offset] = 0x0D  // \r
+        dest[offset + 1] = 0x0A  // \n
+        return offset + 2
+    }
+
+    internal func write(to buffer: inout ByteBuffer) {
+        let requiredBytes = serializedByteCount()
+        buffer.writeWithUnsafeMutableBytes(minimumWritableBytes: requiredBytes) { rawDest in
+            guard let destBase = rawDest.baseAddress else {
+                return 0
+            }
+            let dest = destBase.assumingMemoryBound(to: UInt8.self)
+            return self.writeBytes(to: dest)
+        }
     }
 
     func toBytes() -> [UInt8] {

@@ -79,24 +79,33 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
     private let verifyDiscoveredServersByIp: Bool
 
     typealias InboundIn = ByteBuffer
-    private let state = NIOLockedValueBox(NatsState.pending)
+    private let state = ManagedAtomic<UInt8>(NatsState.pending.atomicRawValue)
     private let subscriptions = NIOLockedValueBox([UInt64: NatsSubscription]())
 
     // Helper methods for state access
     internal var currentState: NatsState {
-        state.withLockedValue { $0 }
+        NatsState(atomicRawValue: state.load(ordering: .acquiring))
     }
 
     internal func setState(_ newState: NatsState) {
-        state.withLockedValue { $0 = newState }
+        state.store(newState.atomicRawValue, ordering: .releasing)
     }
 
     /// Sets the state to `newState`, unless the client is closed.
     internal func setStateUnlessClosed(_ newState: NatsState) {
-        state.withLockedValue { state in
-            if state != .closed {
-                state = newState
+        let closedRaw = NatsState.closed.atomicRawValue
+        let targetRaw = newState.atomicRawValue
+        var observed = state.load(ordering: .acquiring)
+        while observed != closedRaw {
+            let result = state.compareExchange(
+                expected: observed,
+                desired: targetRaw,
+                ordering: .acquiringAndReleasing
+            )
+            if result.exchanged {
+                return
             }
+            observed = result.original
         }
     }
 
@@ -799,7 +808,7 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
             break
         }
         if let lastErr {
-            self.state.withLockedValue { $0 = .disconnected }
+            self.setState(.disconnected)
             switch lastErr {
             case let error as ChannelError:
                 serverInfoContinuation.withLockedValue { $0 = nil }
@@ -1467,7 +1476,7 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
         try await self.reconnectTask?.value
 
         guard let eventLoop = self.channel?.eventLoop else {
-            self.state.withLockedValue { $0 = .closed }
+            self.setState(.closed)
             self.pingTask?.cancel()
             self.fire(.closed)
             return
@@ -1475,7 +1484,7 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
         let promise = eventLoop.makePromise(of: Void.self)
 
         eventLoop.execute {
-            self.state.withLockedValue { $0 = .closed }
+            self.setState(.closed)
             self.pingTask?.cancel()
             self.channel?.close(mode: .all, promise: promise)
         }
@@ -1504,17 +1513,17 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
         // Handle case where channel is already nil (e.g., during rapid reconnections)
         guard let eventLoop = self.channel?.eventLoop else {
             // Set state to suspended even if channel is nil
-            self.state.withLockedValue { $0 = .suspended }
+            self.setState(.suspended)
             return
         }
         let promise = eventLoop.makePromise(of: Void.self)
 
         eventLoop.execute {  // This ensures the code block runs on the event loop
-            let shouldClose = self.state.withLockedValue { currentState in
-                let wasConnected = currentState == .connected
-                currentState = .suspended
-                return wasConnected
-            }
+            let previousRaw = self.state.exchange(
+                NatsState.suspended.atomicRawValue,
+                ordering: .acquiringAndReleasing
+            )
+            let shouldClose = previousRaw == NatsState.connected.atomicRawValue
 
             if shouldClose {
                 self.pingTask?.cancel()
@@ -1533,7 +1542,7 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
             throw NatsError.ClientError.internalError("channel should not be nil")
         }
         try await eventLoop.submit {
-            let canResume = self.state.withLockedValue { $0 == .suspended }
+            let canResume = self.currentState == .suspended
             guard canResume else {
                 throw NatsError.ClientError.invalidConnection(
                     "unable to resume connection - connection is not in suspended state")
@@ -1595,7 +1604,7 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
             establishedCont?.resume(throwing: errorToUse)
         }
 
-        let shouldHandleDisconnect = state.withLockedValue { $0 == .connected }
+        let shouldHandleDisconnect = self.currentState == .connected
         if shouldHandleDisconnect {
             handleDisconnect()
         }
@@ -1620,7 +1629,8 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
     func errorCaught(context: ChannelHandlerContext, error: Error) {
         logger.debug("Encountered error on the channel: \(error)")
 
-        let isConnecting = state.withLockedValue { $0 == .pending || $0 == .connecting }
+        let currentState = self.currentState
+        let isConnecting = currentState == .pending || currentState == .connecting
         if isConnecting {
             capturedConnectionError.withLockedValue { $0 = error }
         }
@@ -1635,7 +1645,7 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
     }
 
     func handleDisconnect() {
-        state.withLockedValue { $0 = .disconnected }
+        self.setState(.disconnected)
         let channel = self.channel
         if let channel {
             let promise = channel.eventLoop.makePromise(of: Void.self)
@@ -1730,7 +1740,7 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
             }
 
             self.channel?.eventLoop.execute {
-                self.state.withLockedValue { $0 = .connected }
+                self.setState(.connected)
                 self.fire(.connected)
             }
         }
@@ -1760,6 +1770,7 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
         try await write(operation: ClientOp.unsubscribe((sid: sid, max: max - receivedSoFar)))
     }
 
+    @inline(__always)
     func write(operation: ClientOp) async throws {
         guard let buffer = self.batchBuffer else {
             throw NatsError.ClientError.invalidConnection("not connected")
@@ -1929,5 +1940,41 @@ internal struct NatsEventHandler: Sendable {
     init(lid: String, handler: @escaping @Sendable (NatsEvent) -> Void) {
         self.listenerId = lid
         self.handler = handler
+    }
+}
+
+extension NatsState {
+    internal var atomicRawValue: UInt8 {
+        switch self {
+        case .pending:
+            return 0
+        case .connecting:
+            return 1
+        case .connected:
+            return 2
+        case .disconnected:
+            return 3
+        case .closed:
+            return 4
+        case .suspended:
+            return 5
+        }
+    }
+
+    internal init(atomicRawValue: UInt8) {
+        switch atomicRawValue {
+        case 1:
+            self = .connecting
+        case 2:
+            self = .connected
+        case 3:
+            self = .disconnected
+        case 4:
+            self = .closed
+        case 5:
+            self = .suspended
+        default:
+            self = .pending
+        }
     }
 }
