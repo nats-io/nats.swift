@@ -19,12 +19,28 @@ public final class NatsSubscription: AsyncSequence, Sendable {
     public typealias Element = NatsMessage
     public typealias AsyncIterator = SubscriptionIterator
 
+    private typealias BufferElement = Result<NatsMessage, NatsError.SubscriptionError>
+    private typealias WaiterContinuation = UnsafeContinuation<BufferElement?, Never>
+
     public let subject: String
     public let queue: String?
-    private let _max = NIOLockedValueBox<UInt64?>(nil)
+
     internal var max: UInt64? {
-        get { _max.withLockedValue { $0 } }
-        set { _max.withLockedValue { $0 = newValue } }
+        get {
+            state.withLockedValue { $0.max }
+        }
+        set {
+            let shouldRemove: Bool = state.withLockedValue { state in
+                state.max = newValue
+                guard let limit = newValue, state.closed != true else {
+                    return false
+                }
+                return limit <= state.delivered
+            }
+            if shouldRemove {
+                conn.removeSub(sub: self)
+            }
+        }
     }
 
     internal var delivered: UInt64 {
@@ -33,20 +49,46 @@ public final class NatsSubscription: AsyncSequence, Sendable {
     internal var received: UInt64 {
         state.withLockedValue { $0.received }
     }
+    internal var bufferCapacityForTesting: Int {
+        state.withLockedValue { $0.buffer.capacity }
+    }
     internal let sid: UInt64
 
     private struct State: Sendable {
-        var buffer: [Result<NatsMessage, NatsError.SubscriptionError>] = []
+        var buffer = CircularBuffer<BufferElement>(
+            initialCapacity: NatsSubscription.initialBufferCapacity
+        )
         var closed = false
         var delivered: UInt64 = 0
         var received: UInt64 = 0
+        var max: UInt64? = nil
         var slowConsumer = false
-        var continuation:
-            CheckedContinuation<Result<NatsMessage, NatsError.SubscriptionError>?, Never>? = nil
+        var continuation: WaiterContinuation? = nil
 
-        mutating func rearmSlowConsumerBelowHalfCapacity(capacity: UInt64) {
-            if buffer.count <= capacity / 2 { slowConsumer = false }
+        @inline(__always)
+        mutating func afterPop(capacity: UInt64) {
+            if UInt64(buffer.count) <= (capacity / 2) {
+                slowConsumer = false
+            }
+            if buffer.isEmpty
+                && NatsSubscription.shrinkCapacityThreshold < buffer.capacity
+            {
+                buffer = CircularBuffer<BufferElement>(
+                    initialCapacity: NatsSubscription.initialBufferCapacity
+                )
+            }
         }
+    }
+
+    private enum PollDecision {
+        case closed
+        case ready(BufferElement, shouldRemoveSub: Bool)
+        case needSuspend
+    }
+
+    private enum SuspendDecision {
+        case resumeImmediately(BufferElement?)
+        case suspended
     }
 
     private let state = NIOLockedValueBox(State())
@@ -54,20 +96,26 @@ public final class NatsSubscription: AsyncSequence, Sendable {
     private let conn: ConnectionHandler
 
     private static let defaultSubCapacity: UInt64 = 512 * 1024
+    private static let initialBufferCapacity = 64
+    private static let shrinkCapacityThreshold = 4096
 
     convenience init(sid: UInt64, subject: String, queue: String?, conn: ConnectionHandler) throws {
         try self.init(
-            sid: sid, subject: subject, queue: queue, capacity: NatsSubscription.defaultSubCapacity,
-            conn: conn)
+            sid: sid,
+            subject: subject,
+            queue: queue,
+            capacity: NatsSubscription.defaultSubCapacity,
+            conn: conn
+        )
     }
 
     init(
         sid: UInt64, subject: String, queue: String?, capacity: UInt64, conn: ConnectionHandler
     ) throws {
-        if !NatsSubscription.validSubject(subject) {
+        if NatsSubscription.validSubject(subject) != true {
             throw NatsError.SubscriptionError.invalidSubject
         }
-        if let queue, !NatsSubscription.validQueue(queue) {
+        if let queue, NatsSubscription.validQueue(queue) != true {
             throw NatsError.SubscriptionError.invalidQueue
         }
         self.sid = sid
@@ -83,26 +131,26 @@ public final class NatsSubscription: AsyncSequence, Sendable {
 
     func receiveMessage(_ message: NatsMessage) {
         var didBecomeSlowConsumer = false
-        let continuationToResume:
-            CheckedContinuation<Result<NatsMessage, NatsError.SubscriptionError>?, Never>? =
-                state.withLockedValue { state in
-                    if let continuation = state.continuation {
-                        state.continuation = nil
-                        state.received += 1
-                        return continuation
-
-                    } else if state.buffer.count < capacity {
-                        // Only append to buffer if no continuation is available
-                        state.buffer.append(.success(message))
-                        state.received += 1
-                    } else {
-                        if !state.slowConsumer {
-                            state.slowConsumer = true
-                            didBecomeSlowConsumer = true
-                        }
-                    }
-                    return nil
-                }
+        let continuationToResume: WaiterContinuation? = state.withLockedValue { state in
+            if state.closed {
+                return nil
+            }
+            if let continuation = state.continuation {
+                state.continuation = nil
+                state.received += 1
+                return continuation
+            }
+            if UInt64(state.buffer.count) < capacity {
+                state.buffer.append(.success(message))
+                state.received += 1
+                return nil
+            }
+            if state.slowConsumer != true {
+                state.slowConsumer = true
+                didBecomeSlowConsumer = true
+            }
+            return nil
+        }
 
         if didBecomeSlowConsumer {
             conn.fire(.error(NatsError.SubscriptionError.slowConsumer))
@@ -111,30 +159,29 @@ public final class NatsSubscription: AsyncSequence, Sendable {
     }
 
     func receiveError(_ error: NatsError.SubscriptionError) {
-        let continuationToResume:
-            CheckedContinuation<Result<NatsMessage, NatsError.SubscriptionError>?, Never>? =
-                state.withLockedValue { state in
-                    if let continuation = state.continuation {
-                        state.continuation = nil
-                        return continuation
-                    } else {
-                        state.buffer.append(.failure(error))
-                        return nil
-                    }
-                }
+        let continuationToResume: WaiterContinuation? = state.withLockedValue { state in
+            if state.closed {
+                return nil
+            }
+            if let continuation = state.continuation {
+                state.continuation = nil
+                return continuation
+            }
+            state.buffer.append(.failure(error))
+            return nil
+        }
 
         continuationToResume?.resume(returning: .failure(error))
     }
 
     internal func complete() {
-        let continuationToResume:
-            CheckedContinuation<Result<NatsMessage, NatsError.SubscriptionError>?, Never>? =
-                state.withLockedValue { state in
-                    state.closed = true
-                    let cont = state.continuation
-                    state.continuation = nil
-                    return cont
-                }
+        let continuationToResume: WaiterContinuation? = state.withLockedValue { state in
+            state.closed = true
+            state.buffer.removeAll(keepingCapacity: false)
+            let cont = state.continuation
+            state.continuation = nil
+            return cont
+        }
 
         continuationToResume?.resume(returning: nil)
     }
@@ -153,63 +200,100 @@ public final class NatsSubscription: AsyncSequence, Sendable {
     }
 
     private func nextMessage() async throws -> Element? {
-        // Use withTaskCancellationHandler to prevent continuation leaks and hangs
-        // if the parent Task is cancelled while awaiting a message.
-        let result: Result<Element, NatsError.SubscriptionError>? =
-            await withTaskCancellationHandler {
-                await withCheckedContinuation { continuation in
-                    enum Action {
-                        case resume(Result<Element, NatsError.SubscriptionError>?)
-                        case suspend
-                    }
-
-                    let action: Action = state.withLockedValue { state in
-                        if state.closed {
-                            return .resume(nil)
-                        }
-
-                        if let message = state.buffer.first {
-                            state.buffer.removeFirst()
-                            state.rearmSlowConsumerBelowHalfCapacity(capacity: capacity)
-                            return .resume(message)
-                        } else {
-                            state.continuation = continuation
-                            return .suspend
-                        }
-                    }
-
-                    // Resume outside the lock
-                    if case .resume(let val) = action {
-                        continuation.resume(returning: val)
-                    }
-                }
-            } onCancel: {
-                // If the iteration is cancelled, wake up the suspension point and clean up
-                let continuationToResume:
-                    CheckedContinuation<Result<NatsMessage, NatsError.SubscriptionError>?, Never>? =
-                        state.withLockedValue { state in
-                            let cont = state.continuation
-                            state.continuation = nil
-                            return cont
-                        }
-                continuationToResume?.resume(returning: nil)
-            }
-
-        let delivered: UInt64 = state.withLockedValue { state in
-            if case .success? = result { state.delivered += 1 }
-            return state.delivered
+        if Task.isCancelled {
+            return nil
         }
-        if let max, delivered >= max {
-            conn.removeSub(sub: self)
+
+        let decision: PollDecision = state.withLockedValue { state in
+            if state.closed {
+                return .closed
+            }
+            guard let item = state.buffer.popFirst() else {
+                return .needSuspend
+            }
+            state.afterPop(capacity: capacity)
+            if case .success = item {
+                state.delivered += 1
+                let shouldRemove: Bool =
+                    if let limit = state.max {
+                        limit <= state.delivered
+                    } else {
+                        false
+                    }
+                return .ready(item, shouldRemoveSub: shouldRemove)
+            }
+            return .ready(item, shouldRemoveSub: false)
+        }
+
+        switch decision {
+        case .closed:
+            return nil
+        case .ready(let item, let shouldRemoveSub):
+            if shouldRemoveSub {
+                conn.removeSub(sub: self)
+            }
+            switch item {
+            case .success(let msg):
+                return msg
+            case .failure(let error):
+                throw error
+            }
+        case .needSuspend:
+            return try await nextMessageSlowPath()
+        }
+    }
+
+    /// Suspends until a message, error, completion, or task cancellation arrives.
+    /// Kept out-of-line so the buffered fast path in `nextMessage()` avoids allocating
+    /// the larger async frame required for cancellation and continuation machinery.
+    @inline(never)
+    private func nextMessageSlowPath() async throws -> Element? {
+        let result: BufferElement? = await withTaskCancellationHandler {
+            await withUnsafeContinuation { (continuation: WaiterContinuation) in
+                let decision: SuspendDecision = state.withLockedValue { state in
+                    if state.closed || Task.isCancelled {
+                        return .resumeImmediately(nil)
+                    }
+                    if let item = state.buffer.popFirst() {
+                        state.afterPop(capacity: capacity)
+                        return .resumeImmediately(item)
+                    }
+                    state.continuation = continuation
+                    return .suspended
+                }
+
+                if case .resumeImmediately(let item) = decision {
+                    continuation.resume(returning: item)
+                }
+            }
+        } onCancel: {
+            let continuationToResume: WaiterContinuation? = state.withLockedValue { state in
+                let cont = state.continuation
+                state.continuation = nil
+                return cont
+            }
+            continuationToResume?.resume(returning: nil)
+        }
+
+        guard let result else {
+            return nil
         }
 
         switch result {
         case .success(let msg):
+            let shouldRemoveSub: Bool = state.withLockedValue { state in
+                state.delivered += 1
+                if let limit = state.max {
+                    return limit <= state.delivered
+                }
+                return false
+            }
+            if shouldRemoveSub {
+                conn.removeSub(sub: self)
+            }
             return msg
         case .failure(let error):
             throw error
-        default:
-            return nil
         }
     }
 

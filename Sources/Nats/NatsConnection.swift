@@ -22,6 +22,10 @@ import NIOSSL
 import NIOWebSocket
 import NKeys
 
+#if canImport(FoundationNetworking)
+    import FoundationNetworking
+#endif
+
 final class ConnectionHandler: ChannelInboundHandler, Sendable {
     let lang = "Swift"
     let version = "0.0.1"
@@ -79,24 +83,33 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
     private let verifyDiscoveredServersByIp: Bool
 
     typealias InboundIn = ByteBuffer
-    private let state = NIOLockedValueBox(NatsState.pending)
+    private let state = ManagedAtomic<UInt8>(NatsState.pending.atomicRawValue)
     private let subscriptions = NIOLockedValueBox([UInt64: NatsSubscription]())
 
     // Helper methods for state access
     internal var currentState: NatsState {
-        state.withLockedValue { $0 }
+        NatsState(atomicRawValue: state.load(ordering: .acquiring))
     }
 
     internal func setState(_ newState: NatsState) {
-        state.withLockedValue { $0 = newState }
+        state.store(newState.atomicRawValue, ordering: .releasing)
     }
 
     /// Sets the state to `newState`, unless the client is closed.
     internal func setStateUnlessClosed(_ newState: NatsState) {
-        state.withLockedValue { state in
-            if state != .closed {
-                state = newState
+        let closedRaw = NatsState.closed.atomicRawValue
+        let targetRaw = newState.atomicRawValue
+        var observed = state.load(ordering: .acquiring)
+        while observed != closedRaw {
+            let result = state.compareExchange(
+                expected: observed,
+                desired: targetRaw,
+                ordering: .acquiringAndReleasing
+            )
+            if result.exchanged {
+                return
             }
+            observed = result.original
         }
     }
 
@@ -108,7 +121,6 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
     }
 
     private let auth: Auth?
-    private let parseRemainder = NIOLockedValueBox<Data?>(nil)
 
     /// What the handler does with the bytes of the current connection attempt.
     private enum ReadPhase {
@@ -275,7 +287,6 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
     }
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
-
         let state: NatsState = self.currentState
 
         guard state == .connected || state == .pending || state == .connecting else {
@@ -283,9 +294,13 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
             return
         }
 
-        guard !isFromAnotherChannel(context) else { return }
+        if isFromAnotherChannel(context) {
+            return
+        }
         var byteBuffer = self.unwrapInboundIn(data)
-        _ = _inputBuffer.withLockedValue { $0.writeBuffer(&byteBuffer) }
+        _inputBuffer.withLockedValue { (buffer: inout ByteBuffer) -> Void in
+            buffer.writeBuffer(&byteBuffer)
+        }
     }
 
     /// Once the attempt's lines are handled, what another channel reads (e.g. a previous
@@ -296,191 +311,288 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
     }
 
     func channelReadComplete(context: ChannelHandlerContext) {
-
         let state: NatsState = self.currentState
         guard state == .connected || state == .pending || state == .connecting else {
             _inputBuffer.withLockedValue { $0.clear() }
-            parseRemainder.withLockedValue { $0 = nil }
             return
         }
-        guard !isFromAnotherChannel(context) else { return }
-
-        let inputChunkOrNil: Data? = _inputBuffer.withLockedValue { buffer in
-            guard buffer.readableBytes > 0 else { return nil }
-            return Data(buffer: buffer)
-        }
-        guard var inputChunk = inputChunkOrNil else { return }
-
-        let remainder = parseRemainder.withLockedValue { value in
-            let current = value
-            value = nil
-            return current
-        }
-
-        if let remainder = remainder, !remainder.isEmpty {
-            inputChunk.prepend(remainder)
+        if isFromAnotherChannel(context) {
+            return
         }
 
         if readPhase.withLockedValue({ $0 }) == .expectingInfo {
-            _inputBuffer.withLockedValue { $0.clear() }
-            guard let afterInfo = readExpectedInfo(inputChunk, context: context) else {
+            if readExpectedInfoFromBuffer(context: context) != true {
                 return
             }
-            inputChunk = afterInfo
         }
 
-        // Checked in one step: the TLS upgrade drops what is kept under the same lock, and a
+        // Checked in one step: the TLS upgrade drops what is kept in _inputBuffer, and a
         // later attempt may have reset the phase since the checks above.
         let handles = readPhase.withLockedValue { phase in
-            if phase == .holdingAfterInfo {
-                _inputBuffer.withLockedValue { $0.clear() }
-                parseRemainder.withLockedValue { $0 = inputChunk }
-            }
-            return phase == .processing
+            phase == .processing
                 && attemptChannel.withLockedValue { $0 } == ObjectIdentifier(context.channel)
         }
-        guard handles else { return }
+        if handles != true {
+            return
+        }
 
-        processInput(inputChunk, context: context)
+        processBufferedInput(context: context)
     }
 
-    /// Parses the bytes read from the server and handles the operations in them.
-    private func processInput(_ inputChunk: Data, context: ChannelHandlerContext) {
-        let state: NatsState = self.currentState
+    /// Parses the unread bytes in `_inputBuffer` in-place without converting to `Data`
+    /// and delivers each complete operation directly.
+    private func processBufferedInput(context: ChannelHandlerContext) {
+        let chunkOrNil: ByteBuffer? = _inputBuffer.withLockedValue { buffer in
+            guard 0 < buffer.readableBytes else {
+                return nil
+            }
+            var taken = ByteBuffer()
+            swap(&taken, &buffer)
+            return taken
+        }
+        guard var inputChunk = chunkOrNil else {
+            return
+        }
 
+        let state: NatsState = self.currentState
         // Once connected, an INFO that does not parse is skipped and reported, and the
         // connection stays up. During a connection attempt it fails the parse.
         let reportSkippedInfo: ((Error) -> Void)? =
-            state == .connected
-            ? { error in
-                logger.warning("skipping INFO: \(error)")
-                if let error = error as? NatsErrorProtocol {
-                    self.fire(.error(error))
+            if state == .connected {
+                { error in
+                    logger.warning("skipping INFO: \(error)")
+                    if let error = error as? NatsErrorProtocol {
+                        self.fire(.error(error))
+                    }
                 }
-            } : nil
+            } else {
+                nil
+            }
 
-        let parseResult: (ops: [ServerOp], remainder: Data?)
+        var cachedSid: UInt64 = 0
+        var hasCachedSub = false
+        var cachedSub: NatsSubscription? = nil
+        var abortedConnection = false
+
         do {
-            parseResult = try inputChunk.parseOutMessages(
-                onInfoThatDoesNotParse: reportSkippedInfo)
+            try inputChunk.parseInboundFrames(onInfoThatDoesNotParse: reportSkippedInfo) { op in
+                let keepGoing = self.handleParsedOp(
+                    op,
+                    context: context,
+                    cachedSid: &cachedSid,
+                    hasCachedSub: &hasCachedSub,
+                    cachedSub: &cachedSub
+                )
+                if keepGoing != true {
+                    abortedConnection = true
+                }
+                return keepGoing
+            }
         } catch {
-            // if parsing throws an error, clear buffer and remainder, then reconnect
-            _inputBuffer.withLockedValue { $0.clear() }
-            parseRemainder.withLockedValue { $0 = nil }
+            inputChunk.clear()
+            restoreClearedBuffer(&inputChunk)
 
             if self.currentState != .closed && self.currentState != .suspended {
                 // this handler is the last in the pipeline, so an error fired from here would
                 // reach no handler: handle it here, which reports it and closes the connection
                 self.errorCaught(context: context, error: error)
             }
-
             return
         }
-        if let remainder = parseResult.remainder {
-            parseRemainder.withLockedValue { $0 = remainder }
+
+        if abortedConnection {
+            inputChunk.clear()
+            restoreClearedBuffer(&inputChunk)
+            return
         }
-        for op in parseResult.ops {
-            // CONNECT is answered by PONG and refused by -ERR. Any other line, such as an INFO
-            // the server sends first, is handled as usual.
-            switch op {
-            case .pong:
-                if answerConnect(on: context) {
-                    continue
+
+        if inputChunk.readableBytes == 0 {
+            inputChunk.clear()
+        } else {
+            inputChunk.discardReadBytes()
+        }
+
+        let channelId = ObjectIdentifier(context.channel)
+        let stillActive = readPhase.withLockedValue { phase in
+            phase == .processing && attemptChannel.withLockedValue { $0 } == channelId
+        }
+        if stillActive {
+            _inputBuffer.withLockedValue { (buffer: inout ByteBuffer) -> Void in
+                if 0 < buffer.readableBytes {
+                    inputChunk.writeBuffer(&buffer)
                 }
-            case .error(let err):
-                if case .none = connectReply.withLockedValue({ $0 }) {
-                    break
-                }
-                endConnectReply()
-                infoBeforePong.withLockedValue { $0 = nil }
-                takeConnectionEstablishedContinuation()?.resume(throwing: err)
-                // the attempt failed: nothing more this connection sends is handled
-                _inputBuffer.withLockedValue { $0.clear() }
-                parseRemainder.withLockedValue { $0 = nil }
-                Self.closeAttemptChannel(context.channel)
-                return
-            default:
+                swap(&buffer, &inputChunk)
+            }
+        }
+    }
+
+    private func restoreClearedBuffer(_ clearedChunk: inout ByteBuffer) {
+        _inputBuffer.withLockedValue { (buffer: inout ByteBuffer) -> Void in
+            if buffer.readableBytes == 0 && buffer.capacity < clearedChunk.capacity {
+                swap(&buffer, &clearedChunk)
+            } else {
+                buffer.clear()
+            }
+        }
+    }
+
+    @inline(__always)
+    private func handleParsedOp(
+        _ op: ServerOp,
+        context: ChannelHandlerContext,
+        cachedSid: inout UInt64,
+        hasCachedSub: inout Bool,
+        cachedSub: inout NatsSubscription?
+    ) -> Bool {
+        // Hot path first: MSG and HMSG represent 99.9%+ of traffic once connected.
+        switch op {
+        case .message(let msg):
+            if hasCachedSub != true || cachedSid != msg.sid {
+                cachedSid = msg.sid
+                cachedSub = subscriptions.withLockedValue { $0[msg.sid] }
+                hasCachedSub = true
+            }
+            if let sub = cachedSub {
+                let natsMsg = NatsMessage(
+                    payload: msg.payload,
+                    subject: msg.subject,
+                    replySubject: msg.reply,
+                    length: msg.length,
+                    headers: nil,
+                    status: nil,
+                    description: nil
+                )
+                sub.receiveMessage(natsMsg)
+            }
+            return true
+
+        case .hMessage(let msg):
+            if hasCachedSub != true || cachedSid != msg.sid {
+                cachedSid = msg.sid
+                cachedSub = subscriptions.withLockedValue { $0[msg.sid] }
+                hasCachedSub = true
+            }
+            if let sub = cachedSub {
+                let natsMsg = NatsMessage(
+                    payload: msg.payload,
+                    subject: msg.subject,
+                    replySubject: msg.reply,
+                    length: msg.length,
+                    headers: msg.headers,
+                    status: msg.status,
+                    description: msg.description
+                )
+                sub.receiveMessage(natsMsg)
+            }
+            return true
+
+        default:
+            return handleControlOp(op, context: context)
+        }
+    }
+
+    @inline(never)
+    private func handleControlOp(_ op: ServerOp, context: ChannelHandlerContext) -> Bool {
+        // CONNECT is answered by PONG and refused by -ERR. Any other line, such as an INFO
+        // the server sends first, is handled as usual.
+        switch op {
+        case .pong:
+            if answerConnect(on: context) {
+                return true
+            }
+        case .error(let err):
+            if case .none = connectReply.withLockedValue({ $0 }) {
                 break
             }
+            endConnectReply()
+            infoBeforePong.withLockedValue { $0 = nil }
+            takeConnectionEstablishedContinuation()?.resume(throwing: err)
+            // the attempt failed: nothing more this connection sends is handled
+            _inputBuffer.withLockedValue { $0.clear() }
+            Self.closeAttemptChannel(context.channel)
+            return false
+        default:
+            break
+        }
 
-            switch op {
-            case .ping:
-                logger.debug("ping")
-                Task {
-                    do {
-                        try await self.write(operation: .pong)
-                    } catch let err as NatsError.ClientError {
-                        logger.error("error sending pong: \(err)")
-                        self.fire(
-                            .error(err))
-                    } catch {
-                        logger.error("unexpected error sending pong: \(error)")
-                    }
+        switch op {
+        case .ping:
+            logger.debug("ping")
+            Task {
+                do {
+                    try await self.write(operation: .pong)
+                } catch let err as NatsError.ClientError {
+                    logger.error("error sending pong: \(err)")
+                    self.fire(.error(err))
+                } catch {
+                    logger.error("unexpected error sending pong: \(error)")
                 }
-            case .pong:
-                logger.debug("pong")
-                self.outstandingPings.store(0, ordering: AtomicStoreOrdering.relaxed)
-                self.pingQueue.dequeue()?.setRoundTripTime()
-            case .error(let err):
-                logger.debug("error \(err)")
+            }
+        case .pong:
+            logger.debug("pong")
+            self.outstandingPings.store(0, ordering: AtomicStoreOrdering.relaxed)
+            self.pingQueue.dequeue()?.setRoundTripTime()
+        case .error(let err):
+            logger.debug("error \(err)")
+            var shouldAbort = false
 
-                switch err {
-                case .staleConnection, .maxConnectionsExceeded:
-                    _inputBuffer.withLockedValue { $0.clear() }
-                    parseRemainder.withLockedValue { $0 = nil }
-                    context.fireErrorCaught(err)
-                case .permissionsViolation(let operation, let subject, _):
-                    switch operation {
-                    case .subscribe:
-                        subscriptions.withLockedValue { subs in
-                            for (_, s) in subs {
-                                if s.subject == subject {
-                                    s.receiveError(NatsError.SubscriptionError.permissionDenied)
-                                }
+            switch err {
+            case .staleConnection, .maxConnectionsExceeded:
+                _inputBuffer.withLockedValue { $0.clear() }
+                context.fireErrorCaught(err)
+                shouldAbort = true
+            case .permissionsViolation(let operation, let subject, _):
+                switch operation {
+                case .subscribe:
+                    subscriptions.withLockedValue { subs in
+                        for (_, s) in subs {
+                            if s.subject == subject {
+                                s.receiveError(NatsError.SubscriptionError.permissionDenied)
                             }
                         }
-                    case .publish:
-                        self.fire(.error(err))
                     }
-                default:
+                case .publish:
                     self.fire(.error(err))
-                }
-
-                let normalizedError = err.normalizedError
-                // on some errors, force reconnect
-                if normalizedError == "stale connection"
-                    || normalizedError == "maximum connections exceeded"
-                {
-                    _inputBuffer.withLockedValue { $0.clear() }
-                    parseRemainder.withLockedValue { $0 = nil }
-                    context.fireErrorCaught(err)
-                } else {
-                    self.fire(.error(err))
-                }
-            case .message(let msg):
-                self.handleIncomingMessage(msg)
-            case .hMessage(let msg):
-                self.handleIncomingMessage(msg)
-            case .info(let serverInfo):
-                logger.debug("info \(op)")
-                self.serverInfo = serverInfo
-                if serverInfo.lameDuckMode {
-                    self.fire(.lameDuckMode)
-                }
-                switch connectReply.withLockedValue({ $0 }) {
-                case .pong, .pongThenInfo:
-                    infoBeforePong.withLockedValue { $0 = serverInfo }
-                case .infoAfterPong:
-                    updateServersList(info: serverInfo)
-                    endWaitForInfo(on: ObjectIdentifier(context.channel))
-                case .none:
-                    updateServersList(info: serverInfo)
                 }
             default:
-                logger.debug("unknown operation type: \(op)")
+                self.fire(.error(err))
             }
+
+            let normalizedError = err.normalizedError
+            // on some errors, force reconnect
+            if normalizedError == "stale connection"
+                || normalizedError == "maximum connections exceeded"
+            {
+                _inputBuffer.withLockedValue { $0.clear() }
+                context.fireErrorCaught(err)
+                shouldAbort = true
+            } else {
+                self.fire(.error(err))
+            }
+            if shouldAbort {
+                return false
+            }
+        case .info(let serverInfo):
+            logger.debug("info \(op)")
+            self.serverInfo = serverInfo
+            if serverInfo.lameDuckMode {
+                self.fire(.lameDuckMode)
+            }
+            switch connectReply.withLockedValue({ $0 }) {
+            case .pong, .pongThenInfo:
+                infoBeforePong.withLockedValue { $0 = serverInfo }
+            case .infoAfterPong:
+                updateServersList(info: serverInfo)
+                endWaitForInfo(on: ObjectIdentifier(context.channel))
+            case .none:
+                updateServersList(info: serverInfo)
+            }
+        case .ok:
+            break
+        case .message, .hMessage:
+            break
         }
-        _inputBuffer.withLockedValue { $0.clear() }
+        return true
     }
 
     /// Handles a PONG while an attempt waits for the answer to CONNECT: the servers of an INFO
@@ -572,28 +684,39 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
         }
     }
 
-    /// Reads the first line of a connection attempt, which must be INFO, and hands the INFO to
-    /// the attempt. Any other line, or an INFO that does not parse, fails the attempt, is
-    /// reported as an error event, and closes its channel. Returns the bytes after the line, or
-    /// nil when the line is not complete yet or the attempt failed.
-    private func readExpectedInfo(_ chunk: Data, context: ChannelHandlerContext) -> Data? {
-        guard let lineEnd = chunk.range(of: Data([UInt8(ascii: "\r"), UInt8(ascii: "\n")])) else {
-            parseRemainder.withLockedValue { $0 = chunk }
-            return nil
-        }
-        let line = chunk[chunk.startIndex..<lineEnd.lowerBound]
-        let result: Result<ServerInfo, NatsError.ProtocolError>
-        if line.getMessageType() != .info {
-            result = .failure(
-                NatsError.ProtocolError.parserFailure(
-                    "expected INFO as the first line from the server"))
-        } else {
-            do {
-                result = .success(try ServerInfo.parse(data: line))
-            } catch {
-                result = .failure(
-                    NatsError.ProtocolError.parserFailure("INFO does not parse: \(error)"))
-            }
+    /// Reads the first line of a connection attempt from `_inputBuffer`, which must be INFO, and
+    /// hands the INFO to the attempt. Any other line, or an INFO that does not parse, fails the
+    /// attempt, is reported as an error event, and closes its channel. Returns true when INFO was
+    /// consumed and false when the line is not complete yet or the attempt failed.
+    private func readExpectedInfoFromBuffer(context: ChannelHandlerContext) -> Bool {
+        let parsedOrNil:
+            (result: Result<ServerInfo, NatsError.ProtocolError>, consumedBytes: Int)? =
+                _inputBuffer.withLockedValue { buffer in
+                    guard 0 < buffer.readableBytes else {
+                        return nil
+                    }
+                    let outcome = buffer.withUnsafeReadableBytes { rawBuffer in
+                        NatsFrameParser.parseInitialInfoLine(in: rawBuffer)
+                    }
+                    guard let outcome else {
+                        return nil
+                    }
+                    switch outcome.result {
+                    case .success:
+                        buffer.moveReaderIndex(forwardBy: outcome.consumedBytes)
+                        if buffer.readableBytes == 0 {
+                            buffer.clear()
+                        } else {
+                            buffer.discardReadBytes()
+                        }
+                    case .failure:
+                        buffer.clear()
+                    }
+                    return outcome
+                }
+
+        guard let parsed = parsedOrNil else {
+            return false
         }
 
         let continuation = serverInfoContinuation.withLockedValue { cont in
@@ -601,39 +724,19 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
             cont = nil
             return toResume
         }
-        switch result {
+        switch parsed.result {
         case .success(let info):
             logger.debug("server info")
             readPhase.withLockedValue { $0 = .holdingAfterInfo }
             continuation?.resume(returning: info)
-            return Data(chunk[lineEnd.upperBound...])
+            return true
         case .failure(let error):
             logger.debug("connection attempt failed: \(error)")
             context.close(promise: nil)
             continuation?.resume(throwing: error)
             fire(.error(error))
-            return nil
+            return false
         }
-    }
-
-    private func handleIncomingMessage(_ message: MessageInbound) {
-        let natsMsg = NatsMessage(
-            payload: message.payload, subject: message.subject, replySubject: message.reply,
-            length: message.length, headers: nil, status: nil, description: nil)
-        deliverOutsideLock(natsMsg, toSid: message.sid)
-    }
-
-    private func handleIncomingMessage(_ message: HMessageInbound) {
-        let natsMsg = NatsMessage(
-            payload: message.payload, subject: message.subject, replySubject: message.reply,
-            length: message.length, headers: message.headers, status: message.status,
-            description: message.description)
-        deliverOutsideLock(natsMsg, toSid: message.sid)
-    }
-
-    private func deliverOutsideLock(_ natsMsg: NatsMessage, toSid sid: UInt64) {
-        let sub = subscriptions.withLockedValue { $0[sid] }
-        sub?.receiveMessage(natsMsg)
     }
 
     func connect() async throws {
@@ -709,7 +812,7 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
             break
         }
         if let lastErr {
-            self.state.withLockedValue { $0 = .disconnected }
+            self.setState(.disconnected)
             switch lastErr {
             case let error as ChannelError:
                 serverInfoContinuation.withLockedValue { $0 = nil }
@@ -773,7 +876,6 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
         // a websocket with TLS and TLS first have TLS from the start
         let tls = s.lowercasedScheme == "wss" || (self.tlsFirst && !s.isWebsocket)
         current.withLockedValue { $0 = CurrentServer(server: server, tls: tls) }
-        parseRemainder.withLockedValue { $0 = nil }
         _inputBuffer.withLockedValue { $0.clear() }
         var infoTask: Task<(), Never>? = nil
         // the channel this attempt dialed
@@ -915,10 +1017,7 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
                     // event loop task that adds the TLS handler.
                     self._inputBuffer.withLockedValue { $0.clear() }
                     self.attemptChannel.withLockedValue { $0 = ObjectIdentifier(channel) }
-                    self.readPhase.withLockedValue { phase in
-                        self.parseRemainder.withLockedValue { $0 = nil }
-                        phase = .processing
-                    }
+                    self.readPhase.withLockedValue { $0 = .processing }
                     self.current.withLockedValue { $0?.tls = true }
                     try channel.pipeline.syncOperations.addHandlers(
                         [sslHandlerBox.value, self.makeNameCheck(for: server)], position: .first)
@@ -942,14 +1041,10 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
                 self.readPhase.withLockedValue { $0 = .processing }
                 // before the held bytes, so that a reply to them goes to this connection
                 self.batchBuffer = BatchBuffer(channel: channel)
-                let held = self.parseRemainder.withLockedValue { value in
-                    let current = value
-                    value = nil
-                    return current
-                }
-                if let held, !held.isEmpty {
+                let hasHeldBytes = self._inputBuffer.withLockedValue { 0 < $0.readableBytes }
+                if hasHeldBytes {
                     let context = try channel.pipeline.syncOperations.context(handler: self)
-                    self.processInput(held, context: context)
+                    self.processBufferedInput(context: context)
                 }
             }.get()
         }
@@ -1385,7 +1480,7 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
         try await self.reconnectTask?.value
 
         guard let eventLoop = self.channel?.eventLoop else {
-            self.state.withLockedValue { $0 = .closed }
+            self.setState(.closed)
             self.pingTask?.cancel()
             self.fire(.closed)
             return
@@ -1393,7 +1488,7 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
         let promise = eventLoop.makePromise(of: Void.self)
 
         eventLoop.execute {
-            self.state.withLockedValue { $0 = .closed }
+            self.setState(.closed)
             self.pingTask?.cancel()
             self.channel?.close(mode: .all, promise: promise)
         }
@@ -1422,17 +1517,17 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
         // Handle case where channel is already nil (e.g., during rapid reconnections)
         guard let eventLoop = self.channel?.eventLoop else {
             // Set state to suspended even if channel is nil
-            self.state.withLockedValue { $0 = .suspended }
+            self.setState(.suspended)
             return
         }
         let promise = eventLoop.makePromise(of: Void.self)
 
         eventLoop.execute {  // This ensures the code block runs on the event loop
-            let shouldClose = self.state.withLockedValue { currentState in
-                let wasConnected = currentState == .connected
-                currentState = .suspended
-                return wasConnected
-            }
+            let previousRaw = self.state.exchange(
+                NatsState.suspended.atomicRawValue,
+                ordering: .acquiringAndReleasing
+            )
+            let shouldClose = previousRaw == NatsState.connected.atomicRawValue
 
             if shouldClose {
                 self.pingTask?.cancel()
@@ -1451,7 +1546,7 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
             throw NatsError.ClientError.internalError("channel should not be nil")
         }
         try await eventLoop.submit {
-            let canResume = self.state.withLockedValue { $0 == .suspended }
+            let canResume = self.currentState == .suspended
             guard canResume else {
                 throw NatsError.ClientError.invalidConnection(
                     "unable to resume connection - connection is not in suspended state")
@@ -1486,10 +1581,8 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
     func channelActive(context: ChannelHandlerContext) {
         logger.debug("TCP channel active")
 
-        parseRemainder.withLockedValue { $0 = nil }
-
         self._inputBuffer.withLockedValue {
-            $0 = context.channel.allocator.buffer(capacity: 1024 * 1024 * 8)
+            $0 = context.channel.allocator.buffer(capacity: 64 * 1_024)
         }
     }
 
@@ -1515,7 +1608,7 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
             establishedCont?.resume(throwing: errorToUse)
         }
 
-        let shouldHandleDisconnect = state.withLockedValue { $0 == .connected }
+        let shouldHandleDisconnect = self.currentState == .connected
         if shouldHandleDisconnect {
             handleDisconnect()
         }
@@ -1540,7 +1633,8 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
     func errorCaught(context: ChannelHandlerContext, error: Error) {
         logger.debug("Encountered error on the channel: \(error)")
 
-        let isConnecting = state.withLockedValue { $0 == .pending || $0 == .connecting }
+        let currentState = self.currentState
+        let isConnecting = currentState == .pending || currentState == .connecting
         if isConnecting {
             capturedConnectionError.withLockedValue { $0 = error }
         }
@@ -1555,7 +1649,7 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
     }
 
     func handleDisconnect() {
-        state.withLockedValue { $0 = .disconnected }
+        self.setState(.disconnected)
         let channel = self.channel
         if let channel {
             let promise = channel.eventLoop.makePromise(of: Void.self)
@@ -1650,7 +1744,7 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
             }
 
             self.channel?.eventLoop.execute {
-                self.state.withLockedValue { $0 = .connected }
+                self.setState(.connected)
                 self.fire(.connected)
             }
         }
@@ -1680,6 +1774,7 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
         try await write(operation: ClientOp.unsubscribe((sid: sid, max: max - receivedSoFar)))
     }
 
+    @inline(__always)
     func write(operation: ClientOp) async throws {
         guard let buffer = self.batchBuffer else {
             throw NatsError.ClientError.invalidConnection("not connected")
@@ -1849,5 +1944,41 @@ internal struct NatsEventHandler: Sendable {
     init(lid: String, handler: @escaping @Sendable (NatsEvent) -> Void) {
         self.listenerId = lid
         self.handler = handler
+    }
+}
+
+extension NatsState {
+    internal var atomicRawValue: UInt8 {
+        switch self {
+        case .pending:
+            return 0
+        case .connecting:
+            return 1
+        case .connected:
+            return 2
+        case .disconnected:
+            return 3
+        case .closed:
+            return 4
+        case .suspended:
+            return 5
+        }
+    }
+
+    internal init(atomicRawValue: UInt8) {
+        switch atomicRawValue {
+        case 1:
+            self = .connecting
+        case 2:
+            self = .connected
+        case 3:
+            self = .disconnected
+        case 4:
+            self = .closed
+        case 5:
+            self = .suspended
+        default:
+            self = .pending
+        }
     }
 }
