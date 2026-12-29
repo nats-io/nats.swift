@@ -40,7 +40,7 @@ public struct StatusCode: Equatable, Sendable {
     }
 
     init?(_ value: UInt16) {
-        if !(100..<1000 ~= value) {
+        if value < 100 || 1_000 <= value {
             return nil
         }
 
@@ -51,10 +51,32 @@ public struct StatusCode: Equatable, Sendable {
         guard let status = UInt16(value) else {
             return nil
         }
-        if !(100..<1000 ~= status) {
+        if status < 100 || 1_000 <= status {
             return nil
         }
 
         self.value = status
+    }
+
+    @inline(__always)
+    internal init?(utf8Bytes: UnsafeBufferPointer<UInt8>) {
+        guard 0 < utf8Bytes.count else {
+            return nil
+        }
+        var acc: UInt16 = 0
+        for i in 0..<utf8Bytes.count {
+            let byte = utf8Bytes[i]
+            guard 0x30 <= byte && byte <= 0x39 else {  // '0'...'9'
+                return nil
+            }
+            acc = (acc * 10) + UInt16(byte - 0x30)  // '0'
+            if 1_000 <= acc {
+                return nil
+            }
+        }
+        if acc < 100 {
+            return nil
+        }
+        self.value = acc
     }
 }

@@ -169,20 +169,10 @@ extension Data {
                             payloadEndIndex, offsetBy: Data.crlf.count, limitedBy: self.endIndex)
                         ?? self.endIndex
 
-                    var payload: Data?
-                    if msg.length > msg.headersLength {
-                        payload = Data()
-                    }
-                    var headers = NatsHeaderMap()
-
                     let headersData = self[headersStartIndex..<headersEndIndex]
+                    let headers: NatsHeaderMap
                     do {
-                        guard let headersString = String(data: headersData, encoding: .utf8)
-                        else {
-                            throw NatsError.ProtocolError.parserFailure(
-                                "header block is not valid UTF-8")
-                        }
-                        headers = try NatsHeaderMap(from: headersString)
+                        headers = try NatsHeaderMap(fromBytes: headersData)
                     } catch {
                         // a header block that does not parse drops only its message
                         logger.error(
@@ -193,9 +183,8 @@ extension Data {
                     msg.description = headers.description
                     msg.headers = headers
 
-                    if var payload = payload {
-                        payload.append(self[payloadStartIndex..<payloadEndIndex])
-                        msg.payload = payload
+                    if msg.headersLength < msg.length {
+                        msg.payload = Data(self[payloadStartIndex..<payloadEndIndex])
                     }
 
                     serverOps.append(.hMessage(msg))

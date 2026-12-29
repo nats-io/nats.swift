@@ -18,44 +18,39 @@ extension ByteBuffer {
     mutating func writeClientOp(_ op: ClientOp) throws {
         switch op {
         case .publish((let subject, let reply, let payload, let headers)):
-            if let payload = payload {
-                self.reserveCapacity(
-                    minimumWritableBytes: payload.count + subject.utf8.count
-                        + NatsOperation.publish.rawValue.count + 12)
-                if headers != nil {
-                    self.writeBytes(NatsOperation.hpublish.rawBytes)
-                } else {
-                    self.writeBytes(NatsOperation.publish.rawBytes)
-                }
-                self.writeString(" ")
-                self.writeString(subject)
-                self.writeString(" ")
-                if let reply = reply {
-                    self.writeString("\(reply) ")
-                }
-                if let headers = headers {
-                    let headers = headers.toBytes()
-                    let totalLen = headers.count + payload.count
-                    let headersLen = headers.count
-                    self.writeString("\(headersLen) \(totalLen)\r\n")
-                    self.writeData(headers)
-                } else {
-                    self.writeString("\(payload.count)\r\n")
-                }
-                self.writeData(payload)
-                self.writeString("\r\n")
+            let payloadCount = payload?.count ?? 0
+            let headersLen = if let headers { headers.serializedByteCount() } else { 0 }
+            let replyLen = if let reply { reply.utf8.count + 1 } else { 0 }
+            self.reserveCapacity(
+                minimumWritableBytes: (((payloadCount + headersLen) + subject.utf8.count)
+                    + replyLen) + 50
+            )
+            if headers != nil {
+                self.writeStaticString("HPUB ")
             } else {
-                self.reserveCapacity(
-                    minimumWritableBytes: subject.utf8.count + NatsOperation.publish.rawValue.count
-                        + 12)
-                self.writeBytes(NatsOperation.publish.rawBytes)
-                self.writeString(" ")
-                self.writeString(subject)
-                if let reply = reply {
-                    self.writeString("\(reply) ")
-                }
-                self.writeString("\r\n")
+                self.writeStaticString("PUB ")
             }
+            self.writeString(subject)
+            self.writeInteger(UInt8(ascii: " "))
+            if let reply = reply {
+                self.writeString(reply)
+                self.writeInteger(UInt8(ascii: " "))
+            }
+            if let headers = headers {
+                let totalLen = headersLen + payloadCount
+                self.writeAsciiDecimal(headersLen)
+                self.writeInteger(UInt8(ascii: " "))
+                self.writeAsciiDecimal(totalLen)
+                self.writeStaticString("\r\n")
+                headers.write(to: &self)
+            } else {
+                self.writeAsciiDecimal(payloadCount)
+                self.writeStaticString("\r\n")
+            }
+            if let payload = payload, 0 < payloadCount {
+                self.writeData(payload)
+            }
+            self.writeStaticString("\r\n")
 
         case .subscribe((let sid, let subject, let queue)):
             if let queue {
@@ -81,6 +76,27 @@ extension ByteBuffer {
             self.writeString("\(NatsOperation.ping.rawValue)\r\n")
         case .pong:
             self.writeString("\(NatsOperation.pong.rawValue)\r\n")
+        }
+    }
+
+    @inline(__always)
+    private mutating func writeAsciiDecimal(_ value: Int) {
+        if value <= 0 {
+            self.writeInteger(UInt8(ascii: "0"))
+            return
+        }
+        var remaining = value
+        withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 20) { scratch in
+            var cursor = 20
+            while 0 < remaining {
+                cursor -= 1
+                let quotient = remaining / 10
+                let digit = remaining - (quotient * 10)
+                scratch[cursor] = UInt8(digit) + 0x30  // '0'
+                remaining = quotient
+            }
+            let digits = UnsafeBufferPointer(rebasing: scratch[cursor..<20])
+            self.writeBytes(UnsafeRawBufferPointer(digits))
         }
     }
 }
