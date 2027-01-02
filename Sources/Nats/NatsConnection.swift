@@ -1387,6 +1387,7 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
         guard let eventLoop = self.channel?.eventLoop else {
             self.state.withLockedValue { $0 = .closed }
             self.pingTask?.cancel()
+            self.failOutstandingPings(NatsError.ClientError.connectionClosed)
             self.fire(.closed)
             return
         }
@@ -1395,6 +1396,7 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
         eventLoop.execute {
             self.state.withLockedValue { $0 = .closed }
             self.pingTask?.cancel()
+            self.failOutstandingPings(NatsError.ClientError.connectionClosed)
             self.channel?.close(mode: .all, promise: promise)
         }
 
@@ -1423,6 +1425,7 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
         guard let eventLoop = self.channel?.eventLoop else {
             // Set state to suspended even if channel is nil
             self.state.withLockedValue { $0 = .suspended }
+            self.failOutstandingPings(NatsError.ClientError.connectionClosed)
             return
         }
         let promise = eventLoop.makePromise(of: Void.self)
@@ -1433,6 +1436,8 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
                 currentState = .suspended
                 return wasConnected
             }
+
+            self.failOutstandingPings(NatsError.ClientError.connectionClosed)
 
             if shouldClose {
                 self.pingTask?.cancel()
@@ -1465,19 +1470,43 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
         try await resume()
     }
 
+    /// Complete every queued RTT command, for a connection that is not going to answer.
+    ///
+    /// A command is enqueued per outgoing `PING` and only completed by the matching `PONG`,
+    /// so a connection that dies with pings in flight leaves promises unfulfilled. NIO traps
+    /// on an unfulfilled promise in `EventLoopFuture.deinit` (`debugOnly`), which crashes
+    /// debug builds of the host application the moment the client is released.
+    ///
+    /// Resetting `outstandingPings` is part of the same fix rather than a separate one: the
+    /// counter is otherwise only cleared by an incoming `PONG`, and `sendPing` returns early
+    /// once it exceeds 2 — *without* writing the `PING` that could earn that `PONG`. A
+    /// connection that misses three pings therefore stays stuck above the threshold and
+    /// force-disconnects on every subsequent ping tick, even after it reconnects cleanly.
+    internal func failOutstandingPings(_ error: Error) {
+        for rttCommand in pingQueue.drain() {
+            rttCommand.fail(error)
+        }
+        outstandingPings.store(0, ordering: AtomicStoreOrdering.relaxed)
+    }
+
     internal func sendPing(_ rttCommand: RttCommand? = nil) async {
         let pingsOut = self.outstandingPings.wrappingIncrementThenLoad(
             ordering: AtomicUpdateOrdering.relaxed)
         if pingsOut > 2 {
+            // This PING is never written, so no PONG can complete its command.
+            rttCommand?.fail(NatsError.ClientError.connectionClosed)
             handleDisconnect()
             return
         }
         let ping = ClientOp.ping
+        let command = rttCommand ?? RttCommand.makeFrom(channel: self.channel)
         do {
-            self.pingQueue.enqueue(rttCommand ?? RttCommand.makeFrom(channel: self.channel))
+            self.pingQueue.enqueue(command)
             try await self.write(operation: ping)
             logger.debug("sent ping: \(pingsOut)")
         } catch {
+            // No PONG will come for a PING that was never written.
+            self.pingQueue.removeFirst(where: { $0 === command })?.fail(error)
             logger.error("Unable to send ping: \(error)")
         }
 
@@ -1514,6 +1543,8 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
             serverInfoCont?.resume(throwing: errorToUse)
             establishedCont?.resume(throwing: errorToUse)
         }
+
+        failOutstandingPings(NatsError.ClientError.connectionClosed)
 
         let shouldHandleDisconnect = state.withLockedValue { $0 == .connected }
         if shouldHandleDisconnect {
@@ -1556,6 +1587,7 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
 
     func handleDisconnect() {
         state.withLockedValue { $0 = .disconnected }
+        failOutstandingPings(NatsError.ClientError.connectionClosed)
         let channel = self.channel
         if let channel {
             let promise = channel.eventLoop.makePromise(of: Void.self)
