@@ -34,11 +34,16 @@ public class NatsServer {
         }
     }
 
+    /// The port the server listens on for route connections of its cluster peers.
+    public var routePort: Int? { return natsRoutePort }
+
     private var process: Process?
     private var natsServerPort: Int?
     private var natsWebsocketPort: Int?
+    private var natsRoutePort: Int?
     private var tlsEnabled = false
     private var pidFile: URL?
+    private var inLameDuckMode = false
 
     public init() {}
 
@@ -73,6 +78,9 @@ public class NatsServer {
         let maxLines = 100
         var serverError: String?
         var outputBuffer = Data()
+        var ready = false
+        // a node of a cluster logs its route port after it is ready
+        var clustered = false
 
         outputHandle.readabilityHandler = { fileHandle in
             let data = fileHandle.availableData
@@ -98,13 +106,22 @@ public class NatsServer {
                     self.natsWebsocketPort = port
                 }
 
-                let ready = line.contains("Server is ready")
+                if let port = self.extractPort(from: line, for: "route connections") {
+                    self.natsRoutePort = port
+                }
+
+                if line.contains("Cluster:  ") {
+                    clustered = true
+                }
+
+                ready = ready || line.contains("Server is ready")
 
                 if !self.tlsEnabled && self.isTLS(from: line) {
                     self.tlsEnabled = true
                 }
 
-                if ready || errorLine != nil || lineCount >= maxLines {
+                let started = ready && (!clustered || self.natsRoutePort != nil)
+                if started || errorLine != nil || lineCount >= maxLines {
                     serverError = errorLine
                     semaphore.signal()
                     outputHandle.readabilityHandler = nil
@@ -135,26 +152,58 @@ public class NatsServer {
     }
 
     public func stop() {
-        if process == nil {
+        guard let process else {
             return
         }
-
-        self.process?.terminate()
-        process?.waitUntilExit()
-        process = nil
+        if inLameDuckMode {
+            // a server in lame duck mode ignores SIGTERM and exits only when it is done
+            kill(process.processIdentifier, SIGKILL)
+        } else {
+            process.terminate()
+        }
+        // A server that does not exit must not hang the test run forever.
+        if !waitForExit(process, seconds: 10) {
+            FileHandle.standardError.write(
+                Data(
+                    "nats-server \(process.processIdentifier) did not exit, killing it\n"
+                        .utf8))
+            kill(process.processIdentifier, SIGKILL)
+            _ = waitForExit(process, seconds: 5)
+        }
+        self.process = nil
+        inLameDuckMode = false
         natsServerPort = port
         tlsEnabled = false
     }
 
+    private func waitForExit(_ process: Process, seconds: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while process.isRunning && Date() < deadline {
+            usleep(10_000)
+        }
+        return !process.isRunning
+    }
+
     public func sendSignal(_ signal: Signal, file: StaticString = #file, line: UInt = #line) {
+        guard let server = self.process else {
+            XCTFail("nats-server is not running", file: file, line: line)
+            return
+        }
         let process = Process()
 
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = ["nats-server", "--signal", "\(signal.rawValue)=\(self.pidFile!.path)"]
+        // By process id: the pid file has the same path for every test process on the machine,
+        // so it may name a server that another test run started.
+        process.arguments = [
+            "nats-server", "--signal", "\(signal.rawValue)=\(server.processIdentifier)",
+        ]
 
         XCTAssertNoThrow(
             try process.run(), "error setting signal", file: file, line: line)
-        self.process = nil
+        // The server stays ours to stop: after a reload it keeps running.
+        if signal == .lameDuckMode {
+            inLameDuckMode = true
+        }
     }
 
     private func extractPort(from string: String, for phrase: String) -> Int? {

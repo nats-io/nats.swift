@@ -43,21 +43,40 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
 
     // Connection options
     internal let retryOnFailedConnect: Bool
-    private let _urls: NIOLockedValueBox<[URL]>
-    private var urls: [URL] {
-        get { _urls.withLockedValue { $0 } }
-        set { _urls.withLockedValue { $0 = newValue } }
+    private let pool: NIOLockedValueBox<ServerPool>
+    /// The configured servers, then the discovered ones.
+    internal var servers: [Server] {
+        pool.withLockedValue { $0.servers }
     }
+    /// The server of the current connection attempt or connection, and whether that
+    /// connection has TLS. The servers its INFOs report are learned on it.
+    private struct CurrentServer: Sendable {
+        let server: Server
+        var tls: Bool
+    }
+    private let current = NIOLockedValueBox<CurrentServer?>(nil)
+    /// The discovered servers skipped for want of a name to verify their certificate
+    /// against, so that each skip is logged once.
+    private let skippedWithoutName = NIOLockedValueBox<Set<Server.Key>>([])
     // nanoseconds representation of TimeInterval
     private let reconnectWait: UInt64
     private let maxReconnects: Int?
     private let retainServersOrder: Bool
     private let pingInterval: TimeInterval
-    private let requireTls: Bool
+    /// The setting that asks for TLS, as messages name it, or nil when none does. When one
+    /// does, every connection to every server uses TLS.
+    private let tlsAskedBy: String?
+    /// Why no connection attempt can succeed with these settings, or nil.
+    private let configurationError: String?
     private let tlsFirst: Bool
+    private let ignoreDiscoveredServers: Bool
     private let rootCertificate: URL?
     private let clientCertificate: URL?
     private let clientKey: URL?
+    /// The name every server's certificate is verified against, set by the user.
+    private let tlsServerName: String?
+    /// A discovered server given as an IP address is verified against that address.
+    private let verifyDiscoveredServersByIp: Bool
 
     typealias InboundIn = ByteBuffer
     private let state = NIOLockedValueBox(NatsState.pending)
@@ -72,6 +91,15 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
         state.withLockedValue { $0 = newState }
     }
 
+    /// Sets the state to `newState`, unless the client is closed.
+    internal func setStateUnlessClosed(_ newState: NatsState) {
+        state.withLockedValue { state in
+            if state != .closed {
+                state = newState
+            }
+        }
+    }
+
     private let subscriptionCounter = ManagedAtomic<UInt64>(0)
     private let _serverInfo = NIOLockedValueBox<ServerInfo?>(nil)
     private var serverInfo: ServerInfo? {
@@ -81,6 +109,45 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
 
     private let auth: Auth?
     private let parseRemainder = NIOLockedValueBox<Data?>(nil)
+
+    /// What the handler does with the bytes of the current connection attempt.
+    private enum ReadPhase {
+        /// The first line from the server must be INFO.
+        case expectingInfo
+        /// INFO was read. What follows is kept unparsed until the attempt has decided whether
+        /// to upgrade to TLS, and dropped when it does.
+        case holdingAfterInfo
+        /// Lines are parsed and handled.
+        case processing
+    }
+    private let readPhase = NIOLockedValueBox(ReadPhase.expectingInfo)
+    /// The channel of the attempt whose lines are handled.
+    private let attemptChannel = NIOLockedValueBox<ObjectIdentifier?>(nil)
+
+    /// What the current connection attempt waits for after CONNECT.
+    private enum ConnectReply {
+        /// Nothing: no attempt waits for the answer to CONNECT.
+        case none
+        /// The PONG that answers CONNECT.
+        case pong
+        /// The PONG that answers CONNECT, then the INFO that nats-server 2.12.0 and later send
+        /// right after it.
+        case pongThenInfo
+        /// The INFO after the first PONG, on `channel`, until `timer` fires.
+        case infoAfterPong(channel: ObjectIdentifier, timer: Scheduled<Void>)
+    }
+    private let connectReply = NIOLockedValueBox(ConnectReply.none)
+    /// The last INFO received between CONNECT and the PONG that answers it. Its servers are
+    /// used once that PONG arrives, unless the attempt then waits for the INFO that follows
+    /// the PONG, and not when the attempt fails.
+    private let infoBeforePong = NIOLockedValueBox<ServerInfo?>(nil)
+    /// Closes the channel of the current attempt when the attempt has not had its first PONG
+    /// within the connection timeout, counted from the start of the connect, name lookup
+    /// included.
+    private let attemptDeadline = NIOLockedValueBox<Scheduled<Void>?>(nil)
+    /// How long an attempt may take from the start of the connect, name lookup included, up to
+    /// its first PONG, and how long it waits for the INFO that follows that PONG.
+    private static let connectTimeout = TimeAmount.seconds(5)
     private let _pingTask = NIOLockedValueBox<RepeatedTask?>(nil)
     private var pingTask: RepeatedTask? {
         get { _pingTask.withLockedValue { $0 } }
@@ -119,10 +186,11 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
         urls: [URL], reconnectWait: TimeInterval, maxReconnects: Int?,
         retainServersOrder: Bool,
         pingInterval: TimeInterval, auth: Auth?, requireTls: Bool, tlsFirst: Bool,
-        clientCertificate: URL?, clientKey: URL?,
-        rootCertificate: URL?, retryOnFailedConnect: Bool
+        tlsOptional: Bool, clientCertificate: URL?, clientKey: URL?,
+        rootCertificate: URL?, tlsServerName: String?, verifyDiscoveredServersByIp: Bool,
+        retryOnFailedConnect: Bool, ignoreDiscoveredServers: Bool
     ) {
-        self._urls = NIOLockedValueBox(urls)
+        self.pool = NIOLockedValueBox(ServerPool(configured: urls))
         self.group = .singleton
         self._inputBuffer = NIOLockedValueBox(allocator.buffer(capacity: 1024))
         self.reconnectWait = UInt64(reconnectWait * 1_000_000_000)
@@ -130,12 +198,80 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
         self.retainServersOrder = retainServersOrder
         self.auth = auth
         self.pingInterval = pingInterval
-        self.requireTls = requireTls
+        let tlsAskedBy = Self.tlsAskedBy(
+            urls: urls, requireTls: requireTls, tlsFirst: tlsFirst, tlsOptional: tlsOptional,
+            rootCertificate: rootCertificate, clientCertificate: clientCertificate,
+            tlsServerName: tlsServerName, verifyDiscoveredServersByIp: verifyDiscoveredServersByIp)
+        self.tlsAskedBy = tlsAskedBy
+        self.configurationError = Self.configurationError(
+            urls: urls, auth: auth, requireTls: requireTls, tlsFirst: tlsFirst,
+            tlsOptional: tlsOptional, tlsAskedBy: tlsAskedBy)
         self.tlsFirst = tlsFirst
         self.clientCertificate = clientCertificate
         self.clientKey = clientKey
         self.rootCertificate = rootCertificate
+        self.tlsServerName = tlsServerName
+        self.verifyDiscoveredServersByIp = verifyDiscoveredServersByIp
         self.retryOnFailedConnect = retryOnFailedConnect
+        self.ignoreDiscoveredServers = ignoreDiscoveredServers
+    }
+
+    /// The setting that asks for TLS for every server, as messages name it: an option by its
+    /// name, or the first `tls://` or `wss://` URL of the list. Nil when nothing asks for TLS,
+    /// as with TLS optional.
+    private static func tlsAskedBy(
+        urls: [URL], requireTls: Bool, tlsFirst: Bool, tlsOptional: Bool, rootCertificate: URL?,
+        clientCertificate: URL?, tlsServerName: String?, verifyDiscoveredServersByIp: Bool
+    ) -> String? {
+        if tlsOptional {
+            return nil
+        } else if tlsFirst {
+            return "withTlsFirst()"
+        } else if requireTls {
+            return "requireTls()"
+        } else if let url = urls.first(where: { ["tls", "wss"].contains($0.lowercasedScheme) }) {
+            return "the URL \(url.quoted)"
+        } else if rootCertificate != nil {
+            return "rootCertificates(_:)"
+        } else if clientCertificate != nil {
+            return "clientCertificate(_:_:)"
+        } else if tlsServerName != nil {
+            return "tlsServerName(_:)"
+        } else if verifyDiscoveredServersByIp {
+            return "verifyDiscoveredServersByIp()"
+        }
+        return nil
+    }
+
+    private static func configurationError(
+        urls: [URL], auth: Auth?, requireTls: Bool, tlsFirst: Bool, tlsOptional: Bool,
+        tlsAskedBy: String?
+    ) -> String? {
+        if tlsOptional && tlsFirst {
+            return "tlsOptional() cannot be set together with withTlsFirst()"
+        } else if tlsOptional && requireTls {
+            return "tlsOptional() cannot be set together with requireTls()"
+        } else if let tlsAskedBy, let url = urls.first(where: { $0.lowercasedScheme == "ws" }) {
+            // A websocket gets TLS from its scheme, before the first byte: a ws:// URL cannot
+            // be upgraded, and dialing it with TLS would change the URL the user wrote.
+            return wsUrlRefusal(url, tlsAskedBy: tlsAskedBy)
+        } else if auth?.nkey != nil && auth?.nkeyPath != nil {
+            return "cannot use both nkey and nkeyPath"
+        }
+        return nil
+    }
+
+    /// Why the `ws://` URL `url` is refused while `tlsAskedBy` asks for TLS.
+    private static func wsUrlRefusal(_ url: URL, tlsAskedBy: String) -> String {
+        "\(tlsAskedBy) asks for TLS, but \(url.quoted) is a ws:// URL; wss:// is the TLS form"
+    }
+
+    /// Throws the configuration error of the client's settings, if they have one. No connection
+    /// attempt can fix it, so ``NatsClient/connect()`` reports it before the first.
+    internal func checkConfiguration() throws {
+        if let configurationError {
+            throw NatsError.ConnectError.invalidConfig(configurationError)
+        }
     }
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
@@ -147,8 +283,16 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
             return
         }
 
+        guard !isFromAnotherChannel(context) else { return }
         var byteBuffer = self.unwrapInboundIn(data)
         _ = _inputBuffer.withLockedValue { $0.writeBuffer(&byteBuffer) }
+    }
+
+    /// Once the attempt's lines are handled, what another channel reads (e.g. a previous
+    /// connection that is still closing) is dropped.
+    private func isFromAnotherChannel(_ context: ChannelHandlerContext) -> Bool {
+        readPhase.withLockedValue { $0 } == .processing
+            && attemptChannel.withLockedValue { $0 } != ObjectIdentifier(context.channel)
     }
 
     func channelReadComplete(context: ChannelHandlerContext) {
@@ -159,6 +303,7 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
             parseRemainder.withLockedValue { $0 = nil }
             return
         }
+        guard !isFromAnotherChannel(context) else { return }
 
         let inputChunkOrNil: Data? = _inputBuffer.withLockedValue { buffer in
             guard buffer.readableBytes > 0 else { return nil }
@@ -176,16 +321,57 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
             inputChunk.prepend(remainder)
         }
 
+        if readPhase.withLockedValue({ $0 }) == .expectingInfo {
+            _inputBuffer.withLockedValue { $0.clear() }
+            guard let afterInfo = readExpectedInfo(inputChunk, context: context) else {
+                return
+            }
+            inputChunk = afterInfo
+        }
+
+        // Checked in one step: the TLS upgrade drops what is kept under the same lock, and a
+        // later attempt may have reset the phase since the checks above.
+        let handles = readPhase.withLockedValue { phase in
+            if phase == .holdingAfterInfo {
+                _inputBuffer.withLockedValue { $0.clear() }
+                parseRemainder.withLockedValue { $0 = inputChunk }
+            }
+            return phase == .processing
+                && attemptChannel.withLockedValue { $0 } == ObjectIdentifier(context.channel)
+        }
+        guard handles else { return }
+
+        processInput(inputChunk, context: context)
+    }
+
+    /// Parses the bytes read from the server and handles the operations in them.
+    private func processInput(_ inputChunk: Data, context: ChannelHandlerContext) {
+        let state: NatsState = self.currentState
+
+        // Once connected, an INFO that does not parse is skipped and reported, and the
+        // connection stays up. During a connection attempt it fails the parse.
+        let reportSkippedInfo: ((Error) -> Void)? =
+            state == .connected
+            ? { error in
+                logger.warning("skipping INFO: \(error)")
+                if let error = error as? NatsErrorProtocol {
+                    self.fire(.error(error))
+                }
+            } : nil
+
         let parseResult: (ops: [ServerOp], remainder: Data?)
         do {
-            parseResult = try inputChunk.parseOutMessages()
+            parseResult = try inputChunk.parseOutMessages(
+                onInfoThatDoesNotParse: reportSkippedInfo)
         } catch {
             // if parsing throws an error, clear buffer and remainder, then reconnect
             _inputBuffer.withLockedValue { $0.clear() }
             parseRemainder.withLockedValue { $0 = nil }
 
             if self.currentState != .closed && self.currentState != .suspended {
-                context.fireErrorCaught(error)
+                // this handler is the last in the pipeline, so an error fired from here would
+                // reach no handler: handle it here, which reports it and closes the connection
+                self.errorCaught(context: context, error: error)
             }
 
             return
@@ -194,48 +380,27 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
             parseRemainder.withLockedValue { $0 = remainder }
         }
         for op in parseResult.ops {
-            // Only resume the server info continuation when we actually receive
-            // an INFO or -ERR op. Do NOT clear it for unrelated ops.
+            // CONNECT is answered by PONG and refused by -ERR. Any other line, such as an INFO
+            // the server sends first, is handled as usual.
             switch op {
+            case .pong:
+                if answerConnect(on: context) {
+                    continue
+                }
             case .error(let err):
-                if let continuation = serverInfoContinuation.withLockedValue({ cont in
-                    let toResume = cont
-                    cont = nil
-                    return toResume
-                }) {
-                    logger.debug("server info error")
-                    continuation.resume(throwing: err)
-                    continue
+                if case .none = connectReply.withLockedValue({ $0 }) {
+                    break
                 }
-            case .info(let info):
-                if let continuation = serverInfoContinuation.withLockedValue({ cont in
-                    let toResume = cont
-                    cont = nil
-                    return toResume
-                }) {
-                    logger.debug("server info")
-                    continuation.resume(returning: info)
-                    continue
-                }
+                endConnectReply()
+                infoBeforePong.withLockedValue { $0 = nil }
+                takeConnectionEstablishedContinuation()?.resume(throwing: err)
+                // the attempt failed: nothing more this connection sends is handled
+                _inputBuffer.withLockedValue { $0.clear() }
+                parseRemainder.withLockedValue { $0 = nil }
+                Self.closeAttemptChannel(context.channel)
+                return
             default:
                 break
-            }
-
-            let connEstablishedCont = connectionEstablishedContinuation.withLockedValue { cont in
-                let toResume = cont
-                cont = nil
-                return toResume
-            }
-
-            if let continuation = connEstablishedCont {
-                logger.debug("conn established")
-                switch op {
-                case .error(let err):
-                    continuation.resume(throwing: err)
-                default:
-                    continuation.resume()
-                }
-                continue
             }
 
             switch op {
@@ -302,12 +467,153 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
                 if serverInfo.lameDuckMode {
                     self.fire(.lameDuckMode)
                 }
-                updateServersList(info: serverInfo)
+                switch connectReply.withLockedValue({ $0 }) {
+                case .pong, .pongThenInfo:
+                    infoBeforePong.withLockedValue { $0 = serverInfo }
+                case .infoAfterPong:
+                    updateServersList(info: serverInfo)
+                    endWaitForInfo(on: ObjectIdentifier(context.channel))
+                case .none:
+                    updateServersList(info: serverInfo)
+                }
             default:
                 logger.debug("unknown operation type: \(op)")
             }
         }
         _inputBuffer.withLockedValue { $0.clear() }
+    }
+
+    /// Handles a PONG while an attempt waits for the answer to CONNECT: the servers of an INFO
+    /// received before it are used, and the attempt is connected, or, against nats-server
+    /// 2.12.0 and later on a connection that started TLS after INFO, waits for the INFO that
+    /// follows, up to the connection timeout, and takes servers only from that INFO. Returns
+    /// false for any other PONG.
+    private func answerConnect(on context: ChannelHandlerContext) -> Bool {
+        let channel = ObjectIdentifier(context.channel)
+        let waitsForInfo: Bool? = connectReply.withLockedValue { reply in
+            switch reply {
+            case .pong:
+                reply = .none
+                return false
+            case .pongThenInfo:
+                let timer = context.eventLoop.scheduleTask(in: Self.connectTimeout) {
+                    // connected without that INFO, which is applied when it arrives
+                    self.endWaitForInfo(on: channel)
+                }
+                reply = .infoAfterPong(channel: channel, timer: timer)
+                return true
+            case .none, .infoAfterPong:
+                return nil
+            }
+        }
+        guard let waitsForInfo else {
+            return false
+        }
+        cancelAttemptDeadline()
+        let info = infoBeforePong.withLockedValue { info in
+            defer { info = nil }
+            return info
+        }
+        if let info, !waitsForInfo {
+            updateServersList(info: info)
+        }
+        if !waitsForInfo {
+            logger.debug("conn established")
+            takeConnectionEstablishedContinuation()?.resume()
+        }
+        return true
+    }
+
+    /// Ends the wait for the INFO after the first PONG on `channel`, and with it the attempt,
+    /// which is connected.
+    private func endWaitForInfo(on channel: ObjectIdentifier) {
+        let ended = connectReply.withLockedValue { reply -> Bool in
+            guard case .infoAfterPong(channel, let timer) = reply else {
+                return false
+            }
+            timer.cancel()
+            reply = .none
+            return true
+        }
+        if ended {
+            logger.debug("conn established")
+            takeConnectionEstablishedContinuation()?.resume()
+        }
+    }
+
+    /// Stops waiting for the answer to CONNECT. With `channel`, only a wait for the INFO after
+    /// the first PONG on that channel.
+    private func endConnectReply(on channel: ObjectIdentifier? = nil) {
+        connectReply.withLockedValue { reply in
+            if case .infoAfterPong(let waiting, let timer) = reply {
+                guard channel == nil || channel == waiting else {
+                    return
+                }
+                timer.cancel()
+            } else if channel != nil {
+                return
+            }
+            reply = .none
+        }
+    }
+
+    private func cancelAttemptDeadline() {
+        attemptDeadline.withLockedValue { deadline in
+            deadline?.cancel()
+            deadline = nil
+        }
+    }
+
+    private func takeConnectionEstablishedContinuation() -> CheckedContinuation<Void, Error>? {
+        connectionEstablishedContinuation.withLockedValue { cont in
+            let toResume = cont
+            cont = nil
+            return toResume
+        }
+    }
+
+    /// Reads the first line of a connection attempt, which must be INFO, and hands the INFO to
+    /// the attempt. Any other line, or an INFO that does not parse, fails the attempt, is
+    /// reported as an error event, and closes its channel. Returns the bytes after the line, or
+    /// nil when the line is not complete yet or the attempt failed.
+    private func readExpectedInfo(_ chunk: Data, context: ChannelHandlerContext) -> Data? {
+        guard let lineEnd = chunk.range(of: Data([UInt8(ascii: "\r"), UInt8(ascii: "\n")])) else {
+            parseRemainder.withLockedValue { $0 = chunk }
+            return nil
+        }
+        let line = chunk[chunk.startIndex..<lineEnd.lowerBound]
+        let result: Result<ServerInfo, NatsError.ProtocolError>
+        if line.getMessageType() != .info {
+            result = .failure(
+                NatsError.ProtocolError.parserFailure(
+                    "expected INFO as the first line from the server"))
+        } else {
+            do {
+                result = .success(try ServerInfo.parse(data: line))
+            } catch {
+                result = .failure(
+                    NatsError.ProtocolError.parserFailure("INFO does not parse: \(error)"))
+            }
+        }
+
+        let continuation = serverInfoContinuation.withLockedValue { cont in
+            let toResume = cont
+            cont = nil
+            return toResume
+        }
+        switch result {
+        case .success(let info):
+            logger.debug("server info")
+            readPhase.withLockedValue { $0 = .holdingAfterInfo }
+            continuation?.resume(returning: info)
+            return Data(chunk[lineEnd.upperBound...])
+        case .failure(let error):
+            logger.debug("connection attempt failed: \(error)")
+            context.close(promise: nil)
+            continuation?.resume(throwing: error)
+            fire(.error(error))
+            return nil
+        }
     }
 
     private func handleIncomingMessage(_ message: MessageInbound) {
@@ -332,16 +638,45 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
 
     func connect() async throws {
         self.setState(.connecting)
-        var servers = self.urls
+        var servers = self.servers
         if !self.retainServersOrder {
-            servers = self.urls.shuffled()
+            servers.shuffle()
         }
+        var listed = Set(servers.map { $0.key })
         var lastErr: Error?
 
         // if there are more reconnect attempts than the number of servers,
         // we are after the initial connect, so sleep between servers
-        let shouldSleep = self.reconnectAttempts >= self.urls.count
-        for s in servers {
+        let shouldSleep =
+            self.reconnectAttempts >= servers.filter { !skipsWithoutTlsName($0) }.count
+        var next = 0
+        while true {
+            // close() and suspend() cancel the reconnect: no further server is dialed
+            try Task.checkCancellation()
+            // nothing is dialed once the client is closed
+            if self.currentState == .closed {
+                throw NatsError.ClientError.connectionClosed
+            }
+            // the servers that a failed attempt learned are tried in this round too
+            var learned = self.servers.filter { !listed.contains($0.key) }
+            if !self.retainServersOrder {
+                learned.shuffle()
+            }
+            listed.formUnion(learned.map { $0.key })
+            servers += learned
+            guard next < servers.count else {
+                break
+            }
+            let server = servers[next]
+            next += 1
+            // a discovered server as the pool has it now: it may have gained TLS in this round
+            guard let s = self.pool.withLockedValue({ $0.latest(server) }) else {
+                continue
+            }
+            // a server that cannot be connected to costs no attempt
+            if skipsWithoutTlsName(s) {
+                continue
+            }
             if let maxReconnects {
                 if reconnectAttempts > 0 && reconnectAttempts >= maxReconnects {
                     throw NatsError.ClientError.maxReconnects
@@ -350,10 +685,14 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
             self.reconnectAttempts += 1
             if shouldSleep {
                 try await Task.sleep(nanoseconds: self.reconnectWait)
+                // close() may have been called during the wait
+                if self.currentState == .closed {
+                    throw NatsError.ClientError.connectionClosed
+                }
             }
 
             do {
-                try await connectToServer(s: s)
+                try await connectToServer(s)
             } catch let error as NatsError.ConnectError {
                 if case .invalidConfig(_) = error {
                     throw error
@@ -394,6 +733,10 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
                 throw NatsError.ConnectError.tlsFailure(err)
             case let err as BoringSSLError:
                 throw NatsError.ConnectError.tlsFailure(err)
+            case let err as NatsError.CertificateNameMismatch:
+                throw NatsError.ConnectError.tlsFailure(err)
+            case let err as NatsError.NoTlsName:
+                throw NatsError.ConnectError.tlsFailure(err)
             case let err as NatsError.ServerError:
                 throw err
             case let err as NatsError.ConnectError:
@@ -420,34 +763,78 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
         return
     }
 
-    private func connectToServer(s: URL) async throws {
+    private func connectToServer(_ server: Server) async throws {
+        let s = server.url
+        // the first line of every attempt must be INFO
+        readPhase.withLockedValue { $0 = .expectingInfo }
+        capturedConnectionError.withLockedValue { $0 = nil }
+        endConnectReply()
+        infoBeforePong.withLockedValue { $0 = nil }
+        // a websocket with TLS and TLS first have TLS from the start
+        let tls = s.lowercasedScheme == "wss" || (self.tlsFirst && !s.isWebsocket)
+        current.withLockedValue { $0 = CurrentServer(server: server, tls: tls) }
+        parseRemainder.withLockedValue { $0 = nil }
+        _inputBuffer.withLockedValue { $0.clear() }
         var infoTask: Task<(), Never>? = nil
-        // this continuation can throw NatsError.ServerError if server responds with
-        // -ERR to client connect (e.g. auth error)
-        let info: ServerInfo = try await withCheckedThrowingContinuation { continuation in
-            serverInfoContinuation.withLockedValue { $0 = continuation }
-            infoTask = Task {
-                await withTaskCancellationHandler {
-                    do {
-                        let (bootstrap, upgradePromise) = self.bootstrapConnection(to: s)
+        // the channel this attempt dialed
+        let dialed = NIOLockedValueBox<Channel?>(nil)
+        // name lookup, TCP connect, websocket upgrade, INFO, TLS handshake, CONNECT and the
+        // first PONG share one budget
+        cancelAttemptDeadline()
+        let deadline = NIODeadline.now() + Self.connectTimeout
+        let timedOut = NIOLockedValueBox(false)
+        do {
+            let info: ServerInfo = try await withCheckedThrowingContinuation { continuation in
+                serverInfoContinuation.withLockedValue { $0 = continuation }
+                infoTask = Task {
+                    await withTaskCancellationHandler {
+                        do {
+                            let (bootstrap, upgradePromise) = self.bootstrapConnection(to: server)
 
-                        guard let host = s.host, let port = s.port else {
-                            upgradePromise.succeed()  // avoid promise leaks
-                            throw NatsError.ConnectError.invalidConfig("no url")
+                            guard let host = s.host, let port = s.port else {
+                                upgradePromise.succeed()  // avoid promise leaks
+                                throw NatsError.ConnectError.invalidConfig("no url")
+                            }
+
+                            let connect = bootstrap.connect(host: host, port: port)
+                            connect.cascadeFailure(to: upgradePromise)
+                            let dialedChannel = try await connect.get()
+                            dialed.withLockedValue { $0 = dialedChannel }
+                            self.channel = dialedChannel
+                            let expiry = dialedChannel.eventLoop.scheduleTask(deadline: deadline) {
+                                timedOut.withLockedValue { $0 = true }
+                                // a websocket upgrade that is not answered ends here
+                                upgradePromise.fail(NatsError.ConnectError.timeout)
+                                Self.closeAttemptChannel(dialedChannel)
+                            }
+                            self.attemptDeadline.withLockedValue { $0 = expiry }
+
+                            guard self.channel != nil else {
+                                upgradePromise.succeed()  // avoid promise leaks
+                                throw NatsError.ClientError.internalError("empty channel")
+                            }
+
+                            try await upgradePromise.futureResult.get()
+                        } catch {
+                            let continuationToResume: CheckedContinuation<ServerInfo, Error>? = self
+                                .serverInfoContinuation.withLockedValue { cont in
+                                    guard let c = cont else { return nil }
+                                    cont = nil
+                                    return c
+                                }
+                            if let continuation = continuationToResume {
+                                continuation.resume(throwing: error)
+                            }
                         }
-
-                        let connect = bootstrap.connect(host: host, port: port)
-                        connect.cascadeFailure(to: upgradePromise)
-                        self.channel = try await connect.get()
-
-                        guard let channel = self.channel else {
-                            upgradePromise.succeed()  // avoid promise leaks
-                            throw NatsError.ClientError.internalError("empty channel")
+                    } onCancel: {
+                        logger.debug("Connection task cancelled")
+                        // Clean up resources
+                        if let channel = self.channel {
+                            channel.close(mode: .all, promise: nil)
+                            self.channel = nil
                         }
+                        self.batchBuffer = nil
 
-                        try await upgradePromise.futureResult.get()
-                        self.batchBuffer = BatchBuffer(channel: channel)
-                    } catch {
                         let continuationToResume: CheckedContinuation<ServerInfo, Error>? = self
                             .serverInfoContinuation.withLockedValue { cont in
                                 guard let c = cont else { return nil }
@@ -455,58 +842,269 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
                                 return c
                             }
                         if let continuation = continuationToResume {
-                            continuation.resume(throwing: error)
+                            continuation.resume(throwing: NatsError.ClientError.cancelled)
                         }
-                    }
-                } onCancel: {
-                    logger.debug("Connection task cancelled")
-                    // Clean up resources
-                    if let channel = self.channel {
-                        channel.close(mode: .all, promise: nil)
-                        self.channel = nil
-                    }
-                    self.batchBuffer = nil
-
-                    let continuationToResume: CheckedContinuation<ServerInfo, Error>? = self
-                        .serverInfoContinuation.withLockedValue { cont in
-                            guard let c = cont else { return nil }
-                            cont = nil
-                            return c
-                        }
-                    if let continuation = continuationToResume {
-                        continuation.resume(throwing: NatsError.ClientError.cancelled)
                     }
                 }
             }
-        }
 
-        await infoTask?.value
-        self.serverInfo = info
-        if (info.tlsRequired ?? false || self.requireTls) && !self.tlsFirst && s.scheme != "wss" {
-            let tlsConfig = try makeTLSConfig()
-            let sslContext = try NIOSSLContext(configuration: tlsConfig)
-            let sslHandler = try NIOSSLClientHandler(
-                context: sslContext, serverHostname: s.host)
-            if let channel = self.channel {
-                // NIOLoopBoundBox.makeBoxSendingValue can be created off the event loop
-                // (takes ownership via `sending`), unlike NIOLoopBound which requires
-                // already being on the event loop at construction time.
-                let sslHandlerBox = NIOLoopBoundBox.makeBoxSendingValue(
-                    sslHandler, eventLoop: channel.eventLoop)
-                try await channel.eventLoop.submit {
-                    try channel.pipeline.syncOperations.addHandler(
-                        sslHandlerBox.value, position: .first)
-                }.get()
+            await infoTask?.value
+            self.serverInfo = info
+            guard let channel = dialed.withLockedValue({ $0 }) else {
+                throw NatsError.ClientError.internalError("empty channel")
             }
+            try await completeConnection(to: server, info: info, on: channel)
+        } catch {
+            // The wait for INFO also ends when another channel closes or reads a line, and the
+            // dial of this attempt may still be running then: wait for it. Then close the channel
+            // it dialed and wait until it is closed, so that nothing it receives later reaches the
+            // next attempt or the connection that follows.
+            await infoTask?.value
+            cancelAttemptDeadline()
+            if let channel = dialed.withLockedValue({ $0 }) {
+                channel.eventLoop.execute { Self.closeAttemptChannel(channel) }
+                try? await channel.closeFuture.get()
+            }
+            if timedOut.withLockedValue({ $0 }) {
+                throw NatsError.ConnectError.timeout
+            }
+            throw error
+        }
+        self.connectedUrl = s
+    }
+
+    /// Closes the channel of a failed attempt or a lost connection at once. Runs on the
+    /// channel's event loop.
+    private static func closeAttemptChannel(_ channel: Channel) {
+        // closed below the TLS handler: a TLS close would wait for the server to answer it
+        let tls = try? channel.pipeline.syncOperations.context(
+            handlerType: NIOSSLClientHandler.self)
+        if let tls {
+            tls.close(promise: nil)
+        } else {
+            channel.close(promise: nil)
+        }
+    }
+
+    /// Upgrades the attempt's channel to TLS when needed, then sends CONNECT and waits for the
+    /// server's answer.
+    private func completeConnection(
+        to server: Server, info: ServerInfo, on channel: Channel
+    ) async throws {
+        // Discovered servers come from INFOs received inside TLS: on a connection that starts
+        // TLS after INFO, the INFO that nats-server 2.12.0 and later send after the first PONG.
+        let waitsForInfo: Bool
+        if try upgradesToTls(server: server, info: info) {
+            // The version of this INFO, read before TLS, decides only whether to wait.
+            waitsForInfo =
+                !ignoreDiscoveredServers
+                && ServerInfo.sendsInfoAfterFirstPong(version: info.version)
+            let sslHandler = try makeSSLHandler(for: server)
+            // NIOLoopBoundBox.makeBoxSendingValue can be created off the event loop
+            // (takes ownership via `sending`), unlike NIOLoopBound which requires
+            // already being on the event loop at construction time.
+            let sslHandlerBox = NIOLoopBoundBox.makeBoxSendingValue(
+                sslHandler, eventLoop: channel.eventLoop)
+            do {
+                try await channel.eventLoop.submit {
+                    // a TLS handler added to a closed connection never starts its handshake
+                    guard channel.isActive else {
+                        throw NatsError.ClientError.connectionClosed
+                    }
+                    // Bytes that arrived after INFO were read before TLS: drop them in the same
+                    // event loop task that adds the TLS handler.
+                    self._inputBuffer.withLockedValue { $0.clear() }
+                    self.attemptChannel.withLockedValue { $0 = ObjectIdentifier(channel) }
+                    self.readPhase.withLockedValue { phase in
+                        self.parseRemainder.withLockedValue { $0 = nil }
+                        phase = .processing
+                    }
+                    self.current.withLockedValue { $0?.tls = true }
+                    try channel.pipeline.syncOperations.addHandlers(
+                        [sslHandlerBox.value, self.makeNameCheck(for: server)], position: .first)
+                    // writes reach this connection only from here on, through TLS
+                    self.batchBuffer = BatchBuffer(channel: channel)
+                }.get()
+            } catch {
+                // the TLS handshake could not start, e.g. the server closed the connection
+                throw NatsError.ConnectError.tlsFailure(error)
+            }
+        } else {
+            waitsForInfo = false
+            try await channel.eventLoop.submit {
+                // No TLS upgrade follows: the servers this INFO lists are used, also when the
+                // attempt fails later, and the bytes that arrived after it are handled now.
+                self.updateServersList(info: info, replacing: false)
+                guard channel.isActive else {
+                    throw NatsError.ClientError.connectionClosed
+                }
+                self.attemptChannel.withLockedValue { $0 = ObjectIdentifier(channel) }
+                self.readPhase.withLockedValue { $0 = .processing }
+                // before the held bytes, so that a reply to them goes to this connection
+                self.batchBuffer = BatchBuffer(channel: channel)
+                let held = self.parseRemainder.withLockedValue { value in
+                    let current = value
+                    value = nil
+                    return current
+                }
+                if let held, !held.isEmpty {
+                    let context = try channel.pipeline.syncOperations.context(handler: self)
+                    self.processInput(held, context: context)
+                }
+            }.get()
         }
 
-        try await sendClientConnectInit()
-        self.connectedUrl = s
+        try await sendClientConnectInit(on: channel, waitingForInfoAfterPong: waitsForInfo)
+    }
+
+    /// Whether the attempt upgrades its connection to `server` to TLS after `info`. A `wss://`
+    /// connection and a TLS-first connection have TLS from the start, and a `ws://` connection
+    /// is never upgraded: its TLS would start below the websocket framing after the upgrade.
+    /// While TLS is asked for, ``NatsClient/connect()`` refuses a `ws://` URL of the list, so
+    /// no server is dialed over `ws://`: a discovered server gets `ws://` only from a `ws://`
+    /// connection. Throws when TLS is asked for and `info` offers none.
+    private func upgradesToTls(server: Server, info: ServerInfo) throws -> Bool {
+        let url = server.url
+        if url.isWebsocket || self.tlsFirst {
+            return false
+        }
+        // With TLS optional nothing asks for TLS, but a tls:// URL, and a server learned on a
+        // connection with TLS, still get it.
+        let serverAsksForTls: String?
+        if server.learnedOverTls {
+            serverAsksForTls = "\(url.quoted) was discovered on a connection with TLS"
+        } else if url.lowercasedScheme == "tls" {
+            serverAsksForTls = "the URL \(url.quoted) asks for TLS"
+        } else {
+            serverAsksForTls = nil
+        }
+        guard let askedBy = self.tlsAskedBy.map({ "\($0) asks for TLS" }) ?? serverAsksForTls
+        else {
+            return info.tlsRequired ?? false
+        }
+        // An INFO with neither tls_required nor tls_available says that the server offers no
+        // TLS: instead of starting a handshake, say which server it is and what asked for TLS.
+        guard info.tlsRequired ?? false || info.tlsAvailable ?? false else {
+            var message =
+                self.tlsAskedBy == nil && server.learnedOverTls
+                ? "\(askedBy), but does not offer it"
+                : "\(askedBy), but \(url.quoted) does not offer it"
+            // tlsOptional() does not take TLS away from a server learned over TLS
+            if self.tlsAskedBy != nil && !server.learnedOverTls {
+                message += "; tlsOptional() leaves TLS to each server"
+            }
+            throw NatsError.ConnectError.tlsFailure(NatsError.TlsNotOffered(description: message))
+        }
+        return true
+    }
+
+    /// The TLS handler for `server`, which sends its TLS name as SNI unless that name is an IP
+    /// address, which SNI cannot carry. Throws when the server has no TLS name.
+    private func makeSSLHandler(for server: Server) throws -> NIOSSLClientHandler {
+        guard let name = tlsName(for: server) else {
+            throw NatsError.NoTlsName(description: "\(server.url.quoted): \(noTlsName(server))")
+        }
+        let sslContext = try NIOSSLContext(configuration: makeTLSConfig())
+        return try NIOSSLClientHandler(
+            context: sslContext, serverHostname: Self.isIPAddress(name) ? nil : name)
+    }
+
+    /// Checks that the certificate of `server` is issued for its TLS name. It goes right after
+    /// the TLS handler.
+    private func makeNameCheck(for server: Server) -> TlsNameCheckHandler {
+        TlsNameCheckHandler(
+            server: server.url.quoted, name: tlsName(for: server) ?? "",
+            remedy: { names in self.nameCheckRemedy(for: server, names: names) })
+    }
+
+    /// The name the certificate of `server` is verified against, and sent as SNI unless it is
+    /// an IP address, or nil when there is none: the server is then not connected to with TLS.
+    ///
+    /// ``NatsClientOptions/tlsServerName(_:)`` sets the name of every server. Without it, a
+    /// configured server is verified against the host of its URL. A discovered server given
+    /// as an IP address is verified against itself with
+    /// ``NatsClientOptions/verifyDiscoveredServersByIp()``, and else against the name it
+    /// inherited, as one more address of a server the client already trusts. A discovered
+    /// host name is verified against itself when it was learned on a connection with TLS, and
+    /// has no name otherwise: a name learned without TLS is not trusted. One trailing dot is
+    /// stripped from every name.
+    private func tlsName(for server: Server) -> String? {
+        if let tlsServerName {
+            return Self.withoutTrailingDot(tlsServerName)
+        }
+        guard server.isDiscovered, let host = server.url.host else {
+            return server.url.host.map(Self.withoutTrailingDot)
+        }
+        if Self.isIPAddress(host) {
+            return verifyDiscoveredServersByIp ? host : server.inheritedName
+        }
+        return server.learnedOverTls ? Self.withoutTrailingDot(host) : nil
+    }
+
+    /// `name` without the one trailing dot of a rooted name: SNI carries a name without it, and
+    /// nats-server refuses a TLS handshake whose name ends in a dot.
+    private static func withoutTrailingDot(_ name: String) -> String {
+        name.hasSuffix(".") ? String(name.dropLast()) : name
+    }
+
+    /// Why the discovered server `server` cannot be connected to with TLS.
+    private func noTlsName(_ server: Server) -> String {
+        var reason =
+            "a discovered server with no name to verify its certificate against; tlsServerName(_:)"
+            + " sets the name every server is verified against"
+        if let host = server.url.host, Self.isIPAddress(host) {
+            reason += ", or " + Self.verifyByIpRemedy
+        }
+        return reason
+    }
+
+    private static let verifyByIpRemedy =
+        "verifyDiscoveredServersByIp() verifies a discovered IP address against itself, which is"
+        + " safe only where the CA that issued the certificates is not shared with others"
+
+    /// What the error of a failed name check of `server`, whose certificate is issued for
+    /// `names`, adds: how its certificate can pass.
+    private func nameCheckRemedy(for server: Server, names: [String]) -> String {
+        var remedy = "; tlsServerName(_:) sets the name every server is verified against"
+        guard server.isDiscovered, tlsServerName == nil else {
+            return remedy
+        }
+        remedy +=
+            ", or each server of the cluster can advertise a name its certificate is issued for"
+            + " (client_advertise in nats-server)"
+        // a certificate issued for the address the server was reported by
+        if !verifyDiscoveredServersByIp, let host = server.url.host,
+            let address = try? SocketAddress(ipAddress: host, port: 0),
+            names.contains(where: { (try? SocketAddress(ipAddress: $0, port: 0)) == address })
+        {
+            remedy += ", or " + Self.verifyByIpRemedy
+        }
+        return remedy
+    }
+
+    /// Whether `server` is skipped: it is connected to with TLS whatever its INFO says, and
+    /// has no name to verify its certificate against. Logged once per server.
+    private func skipsWithoutTlsName(_ server: Server) -> Bool {
+        guard server.isDiscovered, tlsName(for: server) == nil,
+            tlsAskedBy != nil || server.learnedOverTls
+        else {
+            return false
+        }
+        if skippedWithoutName.withLockedValue({ $0.insert(server.key).inserted }) {
+            logger.warning("skipping \(server.url.quoted): \(noTlsName(server))")
+        }
+        return true
+    }
+
+    private static func isIPAddress(_ name: String) -> Bool {
+        (try? SocketAddress(ipAddress: name, port: 0)) != nil
     }
 
     private func makeTLSConfig() throws -> TLSConfiguration {
         var tlsConfiguration =
             TLSConfiguration.makeClientConfiguration()
+        // The name is checked by TlsNameCheckHandler.
+        tlsConfiguration.certificateVerification = .noHostnameVerification
         if let rootCertificate = self.rootCertificate {
             tlsConfiguration.trustRoots = .file(
                 rootCertificate.path)
@@ -529,16 +1127,17 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
         return tlsConfiguration
     }
 
-    private func sendClientConnectInit() async throws {
+    /// Sends CONNECT and PING, and waits for the PONG that answers them, then, with
+    /// `waitingForInfoAfterPong`, for the INFO that follows it, up to the connection timeout.
+    private func sendClientConnectInit(
+        on channel: Channel, waitingForInfoAfterPong: Bool
+    ) async throws {
         var initialConnect = ConnectInfo(
             verbose: false, pedantic: false, userJwt: nil, nkey: "", name: "", echo: true,
             lang: self.lang, version: self.version, natsProtocol: .dynamic, tlsRequired: false,
             user: self.auth?.user ?? "", pass: self.auth?.password ?? "",
             authToken: self.auth?.token ?? "", headers: true, noResponders: true)
 
-        if self.auth?.nkey != nil && self.auth?.nkeyPath != nil {
-            throw NatsError.ConnectError.invalidConfig("cannot use both nkey and nkeyPath")
-        }
         if let auth = self.auth, let credentialsPath = auth.credentialsPath {
             let credentials = try await URLSession.shared.data(from: credentialsPath).0
             guard let jwt = JwtUtils.parseDecoratedJWT(contents: credentials) else {
@@ -588,28 +1187,28 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
             initialConnect.signature = base64sig
             initialConnect.nkey = keypair.publicKeyEncoded
         }
-        let connect = initialConnect
+        var buffer = channel.allocator.buffer(capacity: 0)
+        try buffer.writeClientOp(ClientOp.connect(initialConnect))
+        try buffer.writeClientOp(ClientOp.ping)
+        let connectAndPing = buffer
         // this continuation can throw NatsError.ServerError if server responds with
         // -ERR to client connect (e.g. auth error)
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
+                connectReply.withLockedValue {
+                    $0 = waitingForInfoAfterPong ? .pongThenInfo : .pong
+                }
                 connectionEstablishedContinuation.withLockedValue { $0 = continuation }
-                Task.detached {
-                    do {
-                        try await self.write(operation: ClientOp.connect(connect))
-                        try await self.write(operation: ClientOp.ping)
-                        self.channel?.flush()
-                    } catch {
-                        let continuationToResume: CheckedContinuation<Void, Error>? = self
-                            .connectionEstablishedContinuation.withLockedValue { cont in
-                                guard let c = cont else { return nil }
-                                cont = nil
-                                return c
-                            }
-                        if let continuation = continuationToResume {
-                            continuation.resume(throwing: error)
-                        }
+                // CONNECT and PING go to this attempt's channel, on its event loop, once the
+                // continuation is set: channelInactive fails it only from then on, so a
+                // connection that closed before is found here
+                channel.eventLoop.execute {
+                    guard channel.isActive else {
+                        self.takeConnectionEstablishedContinuation()?.resume(
+                            throwing: self.takeConnectionError())
+                        return
                     }
+                    channel.writeAndFlush(connectAndPing, promise: nil)
                 }
             }
         } onCancel: {
@@ -634,8 +1233,9 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
     }
 
     private func bootstrapConnection(
-        to server: URL
+        to target: Server
     ) -> (ClientBootstrap, EventLoopPromise<Void>) {
+        let server = target.url
         let upgradePromise: EventLoopPromise<Void> = self.group.any().makePromise(of: Void.self)
         let bootstrap = ClientBootstrap(group: self.group)
             .channelOption(
@@ -644,16 +1244,14 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
                 value: 1
             )
             .channelInitializer { channel in
-                if self.requireTls && self.tlsFirst {
+                // A websocket URL gets TLS below the websocket, from its scheme.
+                if self.tlsFirst && !server.isWebsocket {
                     upgradePromise.succeed(())
                     do {
-                        let tlsConfig = try self.makeTLSConfig()
-                        let sslContext = try NIOSSLContext(
-                            configuration: tlsConfig)
-                        let sslHandler = try NIOSSLClientHandler(
-                            context: sslContext, serverHostname: server.host!)
+                        let sslHandler = try self.makeSSLHandler(for: target)
                         do {
-                            try channel.pipeline.syncOperations.addHandler(sslHandler)
+                            try channel.pipeline.syncOperations.addHandlers(
+                                sslHandler, self.makeNameCheck(for: target))
                         } catch {
                             let tlsError = NatsError.ConnectError.tlsFailure(error)
                             return channel.eventLoop.makeFailedFuture(tlsError)
@@ -664,7 +1262,7 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
                         return channel.eventLoop.makeFailedFuture(tlsError)
                     }
                 } else {
-                    if server.scheme == "ws" || server.scheme == "wss" {
+                    if server.isWebsocket {
                         let httpUpgradeRequestHandler = HTTPUpgradeRequestHandler(
                             host: server.host ?? "localhost",
                             path: server.path,
@@ -703,16 +1301,13 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
                             }
                         )
 
-                        if server.scheme == "wss" {
+                        if server.lowercasedScheme == "wss" {
                             do {
-                                let tlsConfig = try self.makeTLSConfig()
-                                let sslContext = try NIOSSLContext(
-                                    configuration: tlsConfig)
-                                let sslHandler = try NIOSSLClientHandler(
-                                    context: sslContext, serverHostname: server.host!)
+                                let sslHandler = try self.makeSSLHandler(for: target)
                                 // The sync methods here are safe because we're on the channel event loop
                                 // due to the promise originating on the event loop of the channel.
-                                try channel.pipeline.syncOperations.addHandler(sslHandler)
+                                try channel.pipeline.syncOperations.addHandlers(
+                                    sslHandler, self.makeNameCheck(for: target))
                             } catch {
                                 let tlsError = NatsError.ConnectError.tlsFailure(error)
                                 upgradePromise.fail(tlsError)
@@ -753,19 +1348,34 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
                     }
                     return channel.eventLoop.makeSucceededFuture(())
                 }
-            }.connectTimeout(.seconds(5))
+            }.connectTimeout(Self.connectTimeout)
         return (bootstrap, upgradePromise)
     }
 
-    private func updateServersList(info: ServerInfo) {
-        if let connectUrls = info.connectUrls {
-            for connectUrl in connectUrls {
-                guard let url = URL(string: connectUrl) else {
-                    continue
-                }
-                if !self.urls.contains(url) {
-                    urls.append(url)
-                }
+    /// Uses the servers that `info`, received on the current connection, lists: as more
+    /// discovered servers for the first INFO of a connection, and in place of the discovered
+    /// servers for a later one, `replacing` them. An INFO without servers changes nothing.
+    private func updateServersList(info: ServerInfo, replacing: Bool = true) {
+        guard !ignoreDiscoveredServers, let connectUrls = info.connectUrls,
+            let current = current.withLockedValue({ $0 })
+        else {
+            return
+        }
+        let websocket = current.server.url.isWebsocket
+        // An IP address it lists is verified against the name this connection was verified
+        // under, or, without TLS, against the name of the configured server it was learned
+        // through, when that is a name and not an address.
+        let reporterName =
+            current.tls || !current.server.isDiscovered
+            ? tlsName(for: current.server) : current.server.inheritedName
+        let name = reporterName.flatMap { Self.isIPAddress($0) ? nil : $0 }
+        pool.withLockedValue { pool in
+            if replacing {
+                pool.replace(
+                    connectUrls, websocket: websocket, tls: current.tls,
+                    current: current.server.key, name: name)
+            } else {
+                pool.add(connectUrls, websocket: websocket, tls: current.tls, name: name)
             }
         }
     }
@@ -800,10 +1410,11 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
         self.fire(.closed)
     }
 
-    private func disconnect() async throws {
+    private func disconnect(_ channel: Channel) async throws {
         self.pingTask?.cancel()
-        self.failOutstandingPings(NatsError.ClientError.connectionClosed)
-        try await self.channel?.close().get()
+        // below TLS: a TLS close would wait for the server, and the reconnect waits for this one
+        channel.eventLoop.execute { Self.closeAttemptChannel(channel) }
+        try await channel.closeFuture.get()
     }
 
     func suspend() async throws {
@@ -882,15 +1493,20 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
         let pingsOut = self.outstandingPings.wrappingIncrementThenLoad(
             ordering: AtomicUpdateOrdering.relaxed)
         if pingsOut > 2 {
+            // This PING is never written, so no PONG can complete its command.
+            rttCommand?.fail(NatsError.ClientError.connectionClosed)
             handleDisconnect()
             return
         }
         let ping = ClientOp.ping
+        let command = rttCommand ?? RttCommand.makeFrom(channel: self.channel)
         do {
-            self.pingQueue.enqueue(rttCommand ?? RttCommand.makeFrom(channel: self.channel))
+            self.pingQueue.enqueue(command)
             try await self.write(operation: ping)
             logger.debug("sent ping: \(pingsOut)")
         } catch {
+            // No PONG will come for a PING that was never written.
+            self.pingQueue.removeFirst(where: { $0 === command })?.fail(error)
             logger.error("Unable to send ping: \(error)")
         }
 
@@ -911,38 +1527,44 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
 
         // If we lost the channel before we delivered server INFO or connection
         // establishment, make sure to fail any pending continuations to avoid leaks.
-        // Use captured error if available (e.g., TLS failure), otherwise use connectionClosed.
-        let errorToUse: Error = capturedConnectionError.withLockedValue({ err in
-            let captured = err
-            err = nil  // Clear after using
-            if let capturedError = captured {
-                return NatsError.ConnectError.tlsFailure(capturedError)
-            } else {
-                return NatsError.ClientError.connectionClosed
-            }
-        })
-
-        if let continuation = serverInfoContinuation.withLockedValue({ cont in
-            let toResume = cont
-            cont = nil
-            return toResume
-        }) {
-            continuation.resume(throwing: errorToUse)
+        let serverInfoCont = serverInfoContinuation.withLockedValue { cont in
+            defer { cont = nil }
+            return cont
+        }
+        // a connection lost while the attempt waits for the INFO after the first PONG fails it
+        endConnectReply(on: ObjectIdentifier(context.channel))
+        let establishedCont = connectionEstablishedContinuation.withLockedValue { cont in
+            defer { cont = nil }
+            return cont
+        }
+        // with no continuation waiting, the error stays for the one sendClientConnectInit sets
+        if serverInfoCont != nil || establishedCont != nil {
+            let errorToUse = takeConnectionError()
+            serverInfoCont?.resume(throwing: errorToUse)
+            establishedCont?.resume(throwing: errorToUse)
         }
 
-        if let continuation = connectionEstablishedContinuation.withLockedValue({ cont in
-            let toResume = cont
-            cont = nil
-            return toResume
-        }) {
-            continuation.resume(throwing: errorToUse)
-        }
-
-        failOutstandingPings(errorToUse)
+        failOutstandingPings(NatsError.ClientError.connectionClosed)
 
         let shouldHandleDisconnect = state.withLockedValue { $0 == .connected }
         if shouldHandleDisconnect {
             handleDisconnect()
+        }
+    }
+
+    /// The error that fails the current attempt once its channel is closed: the error captured on
+    /// the channel (e.g., a TLS failure), else connectionClosed.
+    private func takeConnectionError() -> Error {
+        capturedConnectionError.withLockedValue { err in
+            defer { err = nil }
+            guard let captured = err else {
+                return NatsError.ClientError.connectionClosed
+            }
+            // a line from the server that does not parse is not a TLS failure
+            if captured is NatsError.ProtocolError {
+                return NatsError.ConnectError.io(captured)
+            }
+            return NatsError.ConnectError.tlsFailure(captured)
         }
     }
 
@@ -966,11 +1588,12 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
     func handleDisconnect() {
         state.withLockedValue { $0 = .disconnected }
         failOutstandingPings(NatsError.ClientError.connectionClosed)
-        if let channel = self.channel {
+        let channel = self.channel
+        if let channel {
             let promise = channel.eventLoop.makePromise(of: Void.self)
             Task {
                 do {
-                    try await self.disconnect()
+                    try await self.disconnect(channel)
                     promise.succeed()
                 } catch ChannelError.alreadyClosed {
                     // if the channel was already closed, no need to return error
@@ -989,10 +1612,14 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
             }
         }
 
-        handleReconnect()
+        // what the lost connection reads, and its end, must not reach the first attempt
+        handleReconnect(after: channel?.closeFuture)
     }
 
-    func handleReconnect() {
+    /// Starts reconnecting, once `lost` completes when given.
+    func handleReconnect(after lost: EventLoopFuture<Void>? = nil) {
+        // settings that connect() refuses are never tried
+        guard configurationError == nil else { return }
 
         let isAlreadyReconnecting = _reconnectTask.withLockedValue { task -> Bool in
             guard let activeTask = task else { return false }
@@ -1010,6 +1637,7 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
                 _reconnectTask.withLockedValue { $0 = nil }
             }
 
+            try? await lost?.get()
             var connected = false
             while !Task.isCancelled
                 && (maxReconnects == nil || self.reconnectAttempts < maxReconnects!)
@@ -1023,6 +1651,17 @@ final class ConnectionHandler: ChannelInboundHandler, Sendable {
                     return
                 } catch {
                     logger.debug("Could not reconnect: \(error)")
+                    // No error raised on the channel reports these as an event: no TLS offered,
+                    // a certificate not issued for the server's name, or a discovered server with
+                    // no name to verify its certificate against.
+                    if let error = error as? NatsError.ConnectError,
+                        case .tlsFailure(let cause) = error,
+                        cause is NatsError.TlsNotOffered
+                            || cause is NatsError.CertificateNameMismatch
+                            || cause is NatsError.NoTlsName
+                    {
+                        self.fire(.error(error))
+                    }
                     if !Task.isCancelled {
                         try await Task.sleep(nanoseconds: self.reconnectWait)
                     }
@@ -1214,6 +1853,25 @@ public enum NatsEvent: Sendable {
         case .error(_):
             return .error
         }
+    }
+}
+
+extension URL {
+    /// The scheme in lower case: schemes are compared without regard to case.
+    fileprivate var lowercasedScheme: String? {
+        scheme?.lowercased()
+    }
+
+    fileprivate var isWebsocket: Bool {
+        lowercasedScheme == "ws" || lowercasedScheme == "wss"
+    }
+
+    /// The URL as messages print it: in quotes, without user and password.
+    fileprivate var quoted: String {
+        var components = URLComponents(url: self, resolvingAgainstBaseURL: false)
+        components?.user = nil
+        components?.password = nil
+        return "\"\(components?.string ?? host ?? "")\""
     }
 }
 

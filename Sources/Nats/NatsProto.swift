@@ -54,10 +54,10 @@ enum ServerOp {
     static func parse(from msg: Data) throws -> ServerOp {
         guard msg.count > 2 else {
             throw NatsError.ProtocolError.parserFailure(
-                "unable to parse inbound message: \(String(data: msg, encoding: .utf8)!)")
+                "unable to parse inbound message: \(String(decoding: msg, as: UTF8.self))")
         }
         guard let msgType = msg.getMessageType() else {
-            throw NatsError.ProtocolError.invalidOperation(String(data: msg, encoding: .utf8)!)
+            throw NatsError.ProtocolError.invalidOperation(String(decoding: msg, as: UTF8.self))
         }
         switch msgType {
         case .message:
@@ -65,7 +65,11 @@ enum ServerOp {
         case .hmessage:
             return try hMessage(HMessageInbound.parse(data: msg))
         case .info:
-            return try info(ServerInfo.parse(data: msg))
+            do {
+                return try info(ServerInfo.parse(data: msg))
+            } catch {
+                throw NatsError.ProtocolError.parserFailure("INFO does not parse: \(error)")
+            }
         case .ok:
             return ok
         case .error:
@@ -79,7 +83,7 @@ enum ServerOp {
             return pong
         default:
             throw NatsError.ProtocolError.invalidOperation(
-                "unknown server op: \(String(data: msg, encoding: .utf8)!)")
+                "unknown server op: \(String(decoding: msg, as: UTF8.self))")
         }
     }
 }
@@ -116,8 +120,12 @@ internal struct HMessageInbound: Equatable {
             if let replyData = replyData {
                 replySubject = String(decoding: replyData, as: UTF8.self)
             }
-            let headersLength = Int(String(decoding: lengthHeaders, as: UTF8.self)) ?? 0
-            let length = Int(String(decoding: lengthData, as: UTF8.self)) ?? 0
+            guard let headersLength = Int(String(decoding: lengthHeaders, as: UTF8.self)),
+                let length = Int(String(decoding: lengthData, as: UTF8.self)),
+                headersLength >= 0, headersLength <= length
+            else {
+                throw NatsError.ProtocolError.parserFailure("invalid message size")
+            }
             return HMessageInbound(
                 subject: subject, sid: sid, reply: replySubject, payload: nil,
                 headers: NatsHeaderMap(),
@@ -170,7 +178,9 @@ internal struct MessageInbound: Equatable {
             if let replyData = replyData {
                 replySubject = String(decoding: replyData, as: UTF8.self)
             }
-            let length = Int(String(decoding: lengthData, as: UTF8.self)) ?? 0
+            guard let length = Int(String(decoding: lengthData, as: UTF8.self)), length >= 0 else {
+                throw NatsError.ProtocolError.parserFailure("invalid message size")
+            }
             return MessageInbound(
                 subject: subject, sid: sid, reply: replySubject, payload: nil, length: length)
         }
@@ -205,6 +215,8 @@ struct ServerInfo: Codable, Equatable {
     let authRequired: Bool?
     /// If this is set, then the server must authenticate using TLS.
     let tlsRequired: Bool?
+    /// If this is set, the server accepts TLS without requiring it.
+    let tlsAvailable: Bool?
     /// Maximum payload size that the server will accept.
     let maxPayload: UInt
     /// The protocol version in use.
@@ -237,6 +249,7 @@ struct ServerInfo: Codable, Equatable {
         case version
         case authRequired = "auth_required"
         case tlsRequired = "tls_required"
+        case tlsAvailable = "tls_available"
         case maxPayload = "max_payload"
         case proto
         case clientId = "client_id"
@@ -251,6 +264,22 @@ struct ServerInfo: Codable, Equatable {
     internal static func parse(data: Data) throws -> ServerInfo {
         let info = data.removePrefix(prefix)
         return try JSONDecoder().decode(self, from: info)
+    }
+
+    /// Whether a server whose INFO has `version` sends another INFO after the first PONG,
+    /// which nats-server does from 2.12.0 on. As nats-server compares versions, only the three
+    /// numbers count, so a pre-release counts as its release. A version whose part before any
+    /// `-` or `+` is not exactly three numbers counts as earlier.
+    internal static func sendsInfoAfterFirstPong(version: String) -> Bool {
+        let core = version.prefix { $0 != "-" && $0 != "+" }
+        let parts = core.split(separator: ".", omittingEmptySubsequences: false).map {
+            UInt64($0)
+        }
+        guard parts.count == 3, let major = parts[0], let minor = parts[1], let patch = parts[2]
+        else {
+            return false
+        }
+        return (major, minor, patch) >= (2, 12, 0)
     }
 }
 

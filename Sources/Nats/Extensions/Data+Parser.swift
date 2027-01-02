@@ -80,7 +80,14 @@ extension Data {
         self = other + self
     }
 
-    internal func parseOutMessages() throws -> (ops: [ServerOp], remainder: Data?) {
+    /// Parses the protocol operations in this data.
+    ///
+    /// - Parameter onInfoThatDoesNotParse: when set, an INFO that does not parse is passed to it
+    ///   and skipped, and the rest of the data is parsed. Otherwise it fails the parse, as any
+    ///   other line that does not parse does.
+    internal func parseOutMessages(
+        onInfoThatDoesNotParse: ((Error) -> Void)? = nil
+    ) throws -> (ops: [ServerOp], remainder: Data?) {
         var serverOps = [ServerOp]()
         var startIndex = self.startIndex
         var remainder: Data?
@@ -103,7 +110,17 @@ extension Data {
                 continue
             }
 
-            let serverOp = try ServerOp.parse(from: lineData)
+            let serverOp: ServerOp
+            do {
+                serverOp = try ServerOp.parse(from: lineData)
+            } catch {
+                guard let onInfoThatDoesNotParse, lineData.getMessageType() == .info else {
+                    throw error
+                }
+                onInfoThatDoesNotParse(error)
+                startIndex = nextLineStartIndex
+                continue
+            }
 
             // if it's a message, get the full payload and add to returned data
             if case .message(var msg) = serverOp {
@@ -111,13 +128,14 @@ extension Data {
                     serverOps.append(serverOp)
                 } else {
                     var payload = Data()
-                    let payloadEndIndex = nextLineStartIndex + msg.length
-                    let payloadStartIndex = nextLineStartIndex
-                    // include crlf in the expected payload leangth
-                    if payloadEndIndex + Data.crlf.count > endIndex {
+                    // include crlf in the expected payload length; compare against the bytes
+                    // left so that a size close to Int.max cannot overflow
+                    if msg.length > endIndex - nextLineStartIndex - Data.crlf.count {
                         remainder = self[startIndex..<self.endIndex]
                         break
                     }
+                    let payloadEndIndex = nextLineStartIndex + msg.length
+                    let payloadStartIndex = nextLineStartIndex
                     payload.append(self[payloadStartIndex..<payloadEndIndex])
                     msg.payload = payload
                     startIndex =
@@ -130,12 +148,26 @@ extension Data {
                 //TODO(jrm): Add HMSG handling here too.
             } else if case .hMessage(var msg) = serverOp {
                 if msg.length == 0 {
-                    serverOps.append(serverOp)
+                    // a message without a header block is dropped, as one whose header block
+                    // does not parse is
+                    logger.error(
+                        "dropping message on \(NatsError.escaped(msg.subject)): no header block")
                 } else {
+                    // if the whole msg length (including trailing crlf) is longer
+                    // than the remaining chunk, break and return the remainder
+                    if msg.length > endIndex - nextLineStartIndex - Data.crlf.count {
+                        remainder = self[startIndex..<self.endIndex]
+                        break
+                    }
+
                     let headersStartIndex = nextLineStartIndex
                     let headersEndIndex = nextLineStartIndex + msg.headersLength
                     let payloadStartIndex = headersEndIndex
                     let payloadEndIndex = nextLineStartIndex + msg.length
+                    startIndex =
+                        self.index(
+                            payloadEndIndex, offsetBy: Data.crlf.count, limitedBy: self.endIndex)
+                        ?? self.endIndex
 
                     var payload: Data?
                     if msg.length > msg.headersLength {
@@ -143,16 +175,19 @@ extension Data {
                     }
                     var headers = NatsHeaderMap()
 
-                    // if the whole msg length (including training crlf) is longer
-                    // than the remaining chunk, break and return the remainder
-                    if payloadEndIndex + Data.crlf.count > endIndex {
-                        remainder = self[startIndex..<self.endIndex]
-                        break
-                    }
-
                     let headersData = self[headersStartIndex..<headersEndIndex]
-                    if let headersString = String(data: headersData, encoding: .utf8) {
+                    do {
+                        guard let headersString = String(data: headersData, encoding: .utf8)
+                        else {
+                            throw NatsError.ProtocolError.parserFailure(
+                                "header block is not valid UTF-8")
+                        }
                         headers = try NatsHeaderMap(from: headersString)
+                    } catch {
+                        // a header block that does not parse drops only its message
+                        logger.error(
+                            "dropping message on \(NatsError.escaped(msg.subject)): \(error)")
+                        continue
                     }
                     msg.status = headers.status
                     msg.description = headers.description
@@ -163,10 +198,6 @@ extension Data {
                         msg.payload = payload
                     }
 
-                    startIndex =
-                        self.index(
-                            payloadEndIndex, offsetBy: Data.crlf.count, limitedBy: self.endIndex)
-                        ?? self.endIndex
                     serverOps.append(.hMessage(msg))
                     continue
                 }

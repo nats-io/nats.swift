@@ -40,4 +40,11 @@ internal final class ConcurrentQueue<T: Sendable>: Sendable {
             return array
         }
     }
+
+    /// Remove and return the first element matching `predicate`.
+    func removeFirst(where predicate: (T) -> Bool) -> T? {
+        elements.withLockedValue { array in
+            array.firstIndex(where: predicate).map { array.remove(at: $0) }
+        }
+    }
 }

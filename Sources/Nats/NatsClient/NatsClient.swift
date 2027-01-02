@@ -89,13 +89,21 @@ extension NatsClient {
     /// will not wait until the connection is established but rather return immediatelly.
     ///
     /// > **Throws:**
-    /// > - ``NatsError/ConnectError/invalidConfig(_:)`` if the provided configuration is invalid
+    /// > - ``NatsError/ConnectError/invalidConfig(_:)`` if the provided configuration is invalid.
+    /// >   ``NatsClientOptions/tlsOptional()`` together with ``NatsClientOptions/requireTls()`` or
+    /// >   ``NatsClientOptions/withTlsFirst()`` is reported also with
+    /// >   ``NatsClientOptions/retryOnfailedConnect()``, and so are
+    /// >   ``NatsClientOptions/nkey(_:)`` together with ``NatsClientOptions/nkeyFile(_:)``,
+    /// >   and a `ws://` URL while TLS is asked for
     /// > - ``NatsError/ConnectError/tlsFailure(_:)`` if upgrading to TLS connection fails
-    /// > - ``NatsError/ConnectError/timeout`` if there was a timeout waiting to establish TCP connection
+    /// > - ``NatsError/ConnectError/timeout`` if a connection attempt did not get the server's
+    /// >   first PONG within the connection timeout (5 seconds)
     /// > - ``NatsError/ConnectError/dns(_:)`` if there was an error during dns lookup
     /// > - ``NatsError/ConnectError/io`` if there was other error establishing connection
     /// > - ``NatsError/ServerError/autorization(_:)`` if connection could not be established due to invalid/missing/expired auth
     /// > - ``NatsError/ServerError/other(_:)`` if the server responds to client connection with a different error (e.g. max connections exceeded)
+    /// > - ``NatsError/ClientError/connectionClosed`` if the client is closed, also when
+    /// >   ``NatsClient/close()`` is called while it connects
     public func connect() async throws {
         logger.debug("connect")
         guard let connectionHandler = self.connectionHandler else {
@@ -117,6 +125,9 @@ extension NatsClient {
             break
         }
 
+        // reported at once and never retried: no connection attempt can fix it
+        try connectionHandler.checkConfiguration()
+
         // Set state to connecting immediately to prevent concurrent connect() calls
         connectionHandler.setState(.connecting)
 
@@ -129,8 +140,8 @@ extension NatsClient {
                 connectionHandler.handleReconnect()
             }
         } catch {
-            // Reset state on connection failure
-            connectionHandler.setState(.disconnected)
+            // Reset state on connection failure, unless close() was called meanwhile
+            connectionHandler.setStateUnlessClosed(.disconnected)
             throw error
         }
     }

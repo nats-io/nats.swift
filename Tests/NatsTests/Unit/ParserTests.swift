@@ -11,6 +11,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import NIOCore
+import NIOEmbedded
+import NIOWebSocket
 import XCTest
 
 @testable import Nats
@@ -18,7 +21,22 @@ import XCTest
 class ParserTests: XCTestCase {
 
     static var allTests = [
-        ("testParseOutMessages", testParseOutMessages)
+        ("testParseOutMessages", testParseOutMessages),
+        ("testParseNonUtf8LineThrows", testParseNonUtf8LineThrows),
+        ("testParseInvalidMessageSizesThrow", testParseInvalidMessageSizesThrow),
+        ("testParseHugeMessageSizeWaitsForPayload", testParseHugeMessageSizeWaitsForPayload),
+        ("testParseEmptyHeaderBlockThrows", testParseEmptyHeaderBlockThrows),
+        (
+            "testHeaderBlockThatDoesNotParseDropsOnlyThatMessage",
+            testHeaderBlockThatDoesNotParseDropsOnlyThatMessage
+        ),
+        (
+            "testHeaderWithEmptyValueOrFoldedLineIsDelivered",
+            testHeaderWithEmptyValueOrFoldedLineIsDelivered
+        ),
+        ("testWebsocketTextFrameIsAnError", testWebsocketTextFrameIsAnError),
+        ("testWebsocketContinuationFrameIsAnError", testWebsocketContinuationFrameIsAnError),
+        ("testSendsInfoAfterFirstPong", testSendsInfoAfterFirstPong),
     ]
 
     override func setUp() {
@@ -248,6 +266,142 @@ class ParserTests: XCTestCase {
                     }
                 }
             }
+        }
+    }
+
+    func testParseNonUtf8LineThrows() {
+        let cases: [(String, Data)] = [
+            ("short line", Data([0xff, 0x0d, 0x0a])),
+            ("unknown operation", Data([0xff, 0xfe, 0xfd, 0x0d, 0x0a])),
+            ("client operation", Data("PUB ".utf8) + Data([0xff, 0x0d, 0x0a])),
+        ]
+        for (name, input) in cases {
+            XCTAssertThrowsError(try input.parseOutMessages(), name)
+        }
+    }
+
+    func testParseInvalidMessageSizesThrow() {
+        let cases = [
+            "MSG foo 1 -5\r\nhello\r\n",
+            "MSG foo 1 abc\r\n",
+            "HMSG foo 1 -1 5\r\nhello\r\n",
+            "HMSG foo 1 abc 5\r\nhello\r\n",
+            "HMSG foo 1 0 abc\r\n",
+            "HMSG foo 1 30 5\r\nhello\r\n",
+        ]
+        for input in cases {
+            XCTAssertThrowsError(try Data(input.utf8).parseOutMessages(), input)
+        }
+    }
+
+    func testParseHugeMessageSizeWaitsForPayload() throws {
+        let cases = [
+            "MSG foo 1 9223372036854775807\r\nhello\r\n",
+            "HMSG foo 1 12 9223372036854775807\r\nNATS/1.0\r\n\r\nhello\r\n",
+        ]
+        for input in cases {
+            let data = Data(input.utf8)
+            let result = try data.parseOutMessages()
+            XCTAssertTrue(result.ops.isEmpty, input)
+            XCTAssertEqual(result.remainder, data, input)
+        }
+    }
+
+    func testParseEmptyHeaderBlockThrows() {
+        XCTAssertThrowsError(try NatsHeaderMap(from: ""))
+    }
+
+    func testHeaderBlockThatDoesNotParseDropsOnlyThatMessage() throws {
+        var headerBlocks = [
+            "",
+            "NATS/2.0\r\n\r\n",
+            "NATS/1.0 abc\r\n\r\n",
+            "NATS/1.0\r\na b:c\r\n\r\n",
+            "NATS/1.0\r\n\u{e9}l:x\r\n\r\n",
+            "NATS/1.0\r\nbad\r\n\r\n",
+            "NATS/1.0 503\r\nbad line\r\n\r\n",
+            "NATS/1.0\r\n:v\r\n\r\n",
+        ].map { Data($0.utf8) }
+        // a header block that is not valid UTF-8
+        headerBlocks.append(Data("NATS/1.0\r\nX: ".utf8) + Data([0xff]) + Data("\r\n\r\n".utf8))
+        var inputs = headerBlocks.map { headers in
+            Data("HMSG foo 1 \(headers.count) \(headers.count + 5)\r\n".utf8) + headers
+                + Data("hello\r\nMSG foo 1 5\r\nworld\r\nPING\r\n".utf8)
+        }
+        // a message without a header block
+        inputs.append(Data("HMSG foo 1 0 0\r\n\r\nMSG foo 1 5\r\nworld\r\nPING\r\n".utf8))
+        for input in inputs {
+            let name = String(decoding: input, as: UTF8.self)
+            let result = try input.parseOutMessages()
+            XCTAssertNil(result.remainder, name)
+            guard result.ops.count == 2, case .message(let msg) = result.ops[0],
+                case .ping = result.ops[1]
+            else {
+                XCTFail("expected the second message and PING only: \(name)")
+                continue
+            }
+            XCTAssertEqual(msg.payload, Data("world".utf8), name)
+        }
+    }
+
+    func testHeaderWithEmptyValueOrFoldedLineIsDelivered() throws {
+        let cases: [(String, [(String, String)])] = [
+            ("NATS/1.0\r\nX-A:\r\nX-B: b\r\n\r\n", [("X-A", ""), ("X-B", "b")]),
+            ("NATS/1.0\r\nX: a\r\n b\r\n\r\n", [("X", "a")]),
+        ]
+        for (headers, expected) in cases {
+            let size = headers.utf8.count
+            let input = "HMSG foo 1 \(size) \(size + 5)\r\n\(headers)hello\r\n"
+            let result = try Data(input.utf8).parseOutMessages()
+            XCTAssertNil(result.remainder, input)
+            guard result.ops.count == 1, case .hMessage(let msg) = result.ops[0] else {
+                XCTFail("expected the message: \(input)")
+                continue
+            }
+            XCTAssertEqual(msg.payload, Data("hello".utf8), input)
+            var expectedHeaders = NatsHeaderMap()
+            for (name, value) in expected {
+                expectedHeaders.append(try NatsHeaderName(name), NatsHeaderValue(value))
+            }
+            XCTAssertEqual(msg.headers, expectedHeaders, input)
+        }
+    }
+
+    func testWebsocketTextFrameIsAnError() throws {
+        let channel = EmbeddedChannel(handler: WebSocketByteBufferCodec())
+        XCTAssertThrowsError(
+            try channel.writeInbound(
+                WebSocketFrame(fin: true, opcode: .text, data: ByteBuffer(string: "PING\r\n")))
+        ) { error in
+            XCTAssertEqual(
+                error as? NatsError.ProtocolError,
+                .parserFailure("unexpected websocket text frame"))
+        }
+        XCTAssertNil(try channel.readInbound(as: ByteBuffer.self))
+    }
+
+    func testWebsocketContinuationFrameIsAnError() throws {
+        let channel = EmbeddedChannel(handler: WebSocketByteBufferCodec())
+        XCTAssertThrowsError(
+            try channel.writeInbound(
+                WebSocketFrame(fin: true, opcode: .continuation, data: ByteBuffer(string: "x")))
+        ) { error in
+            XCTAssertEqual(
+                error as? NatsError.ProtocolError,
+                .parserFailure("unexpected websocket continuation frame"))
+        }
+        XCTAssertNil(try channel.readInbound(as: ByteBuffer.self))
+    }
+
+    func testSendsInfoAfterFirstPong() {
+        for version in ["2.12.0", "2.12.0-beta.1", "2.12.1+build", "2.14.0", "3.0.0", "2.13.10"] {
+            XCTAssertTrue(ServerInfo.sendsInfoAfterFirstPong(version: version), version)
+        }
+        for version in [
+            "2.11.9", "2.11.99", "1.99.0", "2.12", "2.12.0.1", "v2.14.0", "2.x.0", "", "-2.12.0",
+            "2..12.0", "2.12.-1",
+        ] {
+            XCTAssertFalse(ServerInfo.sendsInfoAfterFirstPong(version: version), version)
         }
     }
 }
